@@ -137,7 +137,8 @@ public sealed class LaunchPlan
     }
 
     /// <summary>The llama-server command line, in the order llama.cpp needs it.</summary>
-    public string BuildArguments(string modelPath, int contextSize, bool jinja)
+    public string BuildArguments(string modelPath, int contextSize, bool jinja, string? mmprojPath = null,
+                                 string? draftPath = null)
     {
         var llama = _config.LlamaServer;
 
@@ -213,6 +214,22 @@ public sealed class LaunchPlan
         if (jinja)
         {
             args.Append(" --jinja");
+        }
+
+        // --mmproj loads the CLIP vision encoder that makes a multimodal model accept image input.
+        // The projector's file name contains "mmproj", which is how scanning hides it from the
+        // selectable model list (it has no language model inside).
+        if (!string.IsNullOrWhiteSpace(mmprojPath))
+        {
+            args.Append($" --mmproj \"{mmprojPath}\"");
+        }
+
+        // MTP speculative decoding: an "assistant" draft model proposes tokens that the main model
+        // verifies, trading a little VRAM for faster generation. --spec-type selects llama.cpp's
+        // multi-token-prediction path; without it the draft model is not used.
+        if (!string.IsNullOrWhiteSpace(draftPath))
+        {
+            args.Append($" --model-draft \"{draftPath}\" --spec-type draft-mtp");
         }
 
         if (!string.IsNullOrWhiteSpace(llama.ExtraArgs))

@@ -20,6 +20,12 @@ namespace DualLlmPortal
         public JsonElement? Devices { get; set; }
         public int? ContextSize { get; set; }
 
+        /// <summary>Optional vision projector (a .gguf file whose name contains "mmproj") to load with --mmproj.</summary>
+        public string? Mmproj { get; set; }
+
+        /// <summary>Optional MTP draft/assistant model for speculative decoding, loaded with --model-draft.</summary>
+        public string? Draft { get; set; }
+
         /// <summary>{"&lt;ram device id&gt;": layers}: MoE expert layers to place on each RAM device.</summary>
         public JsonElement? ExpertLayers { get; set; }
     }
@@ -435,6 +441,24 @@ namespace DualLlmPortal
                 var intError = ReadOptionalInt(root, "contextSize", out var contextSize);
                 if (intError != null) return intError;
                 parsed.ContextSize = contextSize;
+
+                if (root.TryGetProperty("mmproj", out var mmproj) && mmproj.ValueKind != JsonValueKind.Null)
+                {
+                    if (mmproj.ValueKind != JsonValueKind.String)
+                    {
+                        return "mmproj must be a string";
+                    }
+                    parsed.Mmproj = mmproj.GetString();
+                }
+
+                if (root.TryGetProperty("draft", out var draft) && draft.ValueKind != JsonValueKind.Null)
+                {
+                    if (draft.ValueKind != JsonValueKind.String)
+                    {
+                        return "draft must be a string";
+                    }
+                    parsed.Draft = draft.GetString();
+                }
 
                 if (root.TryGetProperty("expertLayers", out var expertLayers) && expertLayers.ValueKind != JsonValueKind.Null)
                 {

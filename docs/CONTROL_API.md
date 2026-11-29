@@ -32,7 +32,7 @@ Device ids and expert layers are keyed by the ids in your `duallm.config.json`, 
   "deviceCatalog": [ { "id": "local-gpu", "type": "gpu", "label": "Local GPU", "host": null } ],
   "devices": { "local-gpu": true, "worker-ram": false },    // ticked state per device id
   "expertLayers": { "worker-ram": 0 },                      // MoE expert layers per RAM device id
-  "running": { "modelPath": "...", "modelName": "...", "contextSize": 8192, "devices": { }, "expertLayers": { } },  // null unless loaded
+  "running": { "modelPath": "...", "modelName": "...", "contextSize": 8192, "mmprojPath": null, "draftPath": null, "devices": { }, "expertLayers": { } },  // null unless loaded
   "serverReady": false            // true only while llama-server answers its own /health
 }
 ```
@@ -58,14 +58,23 @@ launches the current selection.
   "path": "S:\\models\\a.gguf",
   "devices": { "local-gpu": true, "worker-gpu0": true, "worker-ram": false },
   "contextSize": 32768,
+  "mmproj": "\\models\\mmproj-model-bf16.gguf",
+  "draft": "\\models\\mtp-ggml-model-bf16.gguf",
   "expertLayers": { "worker-ram": 12 }
 }
 ```
 
 `devices` sets the listed devices and leaves the others as they are. `contextSize` defaults to the setup
 page's current choice, and becomes it. `expertLayers` sets how many MoE expert layers go to each RAM device.
+`mmproj` (optional) is a vision projector loaded with `--mmproj` so the model accepts image input; a
+relative path resolves against `modelsDir`, the file must exist and its name must contain `mmproj`
+(files are hidden from `models` for that reason). `draft` (optional) is a speculative-decoding
+draft/assistant GGUF loaded with `--model-draft` and `--spec-type draft-mtp`; relative paths resolve
+against `modelsDir` and the file's architecture must be a draft one (for example `gemma4-assistant`).
+`running.mmprojPath` and `running.draftPath` report what the loaded model actually uses; draft models
+are hidden from `models` too.
 Launches from the API always enable `--jinja` (tool calling) and do not start the optional `integrations`. Errors: `400` (no model, unknown path or device, context size
-too small, a selection that cannot be launched), `409` (a launch is already in progress).
+too small, a selection that cannot be launched, a bad `mmproj`), `409` (a launch is already in progress).
 
 ### `POST /control/stop`
 
