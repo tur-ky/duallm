@@ -97,6 +97,14 @@ portal sends it PowerShell commands instead of Linux ones. It works whether the 
 commands to cmd.exe (the default) or to PowerShell. Everything else in steps 1 to 4 applies, with these
 differences. Run the commands below in **PowerShell as administrator on the worker** unless they say otherwise.
 
+`scripts\setup-windows-worker.ps1` does the ssh server, key, firewall and power steps below in one go (it
+does not build or copy `ggml-rpc-server.exe`). On the worker, in PowerShell as administrator:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/tur-ky/duallm/main/scripts/setup-windows-worker.ps1))) `
+  -PortalPublicKey '<the line from the portal PC .pub file>' -PortalAddress <portal PC IP> -Ports 50052
+```
+
 ### Build
 
 Clone this repository on the worker and build with the **same ref** as the portal PC. It needs the same
