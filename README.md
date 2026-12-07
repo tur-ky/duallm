@@ -110,6 +110,7 @@ Relative paths are relative to the home folder.
 | `kvCacheType` | `q8_0` | Quantisation of both the K and V cache (`f16`, `q8_0`, `q4_0`, ...). Smaller means more context for the same memory. |
 | `cudaPath` | `CUDA_PATH` environment variable | CUDA toolkit whose `bin` is added to the server's PATH. |
 | `extraArgs` | none | Extra `llama-server` arguments added to every launch. |
+| `archExtraArgs` | none | Extra `llama-server` arguments per model architecture (the GGUF's `general.architecture`), for example `{ "gemma4": "--chat-template-file C:\\templates\\gemma4.jinja" }`. |
 
 ### `hosts[]`: other computers
 
@@ -204,7 +205,7 @@ output. Ordering matters to llama.cpp (`--rpc` must come before `--device`), and
 
 ```powershell
 dotnet build DualLlmPortal.sln -c Release
-cd DualLlmPortal.Tests; dotnet run -c Release   # 42 tests: launch-argument building, config validation, worker commands
+cd DualLlmPortal.Tests; dotnet run -c Release   # 43 tests: launch-argument building, config validation, worker commands
 ```
 
 Do not publish by hand with `dotnet publish -o <repo root>`; use `scripts\publish.ps1`, which stages and

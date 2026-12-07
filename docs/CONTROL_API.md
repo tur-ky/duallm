@@ -47,6 +47,40 @@ their state. Replies with the new state. `400` for an unknown id or a value that
 
 `{ "path": "<absolute path of a scanned .gguf>" }` selects the model. `400` if the path is not one of `models`.
 
+### `POST /control/fit`
+
+Sizes a model on an explicit device set with the same estimator the setup page uses for its context
+list, so a client can launch at what actually fits instead of pinning one context size for every
+arrangement of GPUs.
+
+```json
+{ "path": "S:\\models\\a.gguf", "devices": { "local-gpu": true, "worker-gpu0": false } }
+```
+
+`devices` is optional and defaults to the ticked set. The call does not change the page's selected
+model or context size; it measures free memory and runs `llama-fit-params`, and the remote workers it
+has to start are the ones the launch that follows reuses.
+
+```json
+{
+  "ok": true, "apiVersion": 1,
+  "modelPath": "S:\\models\\a.gguf",
+  "trainingContext": 262144,   // the model's own limit, 0 when its metadata does not state one
+  "fitContext": 292940,        // what fits in VRAM on these devices, before the cap
+  "ceiling": 292940,           // fitContext, or trainingContext when this PC's RAM is ticked
+  "maxContext": 262144,        // largest value the page would offer; 0 when nothing fits
+  "options": [2048, 4096, 8192, "…", 262144],
+  "limitingDevice": "RTX 5070",
+  "kibPerToken": 8.9,
+  "useLocalRam": false,
+  "deviceIds": ["local-gpu"]
+}
+```
+
+`maxContext` is 0 with an empty `options` list when the model fits no usable context on that set.
+Errors: `400` (bad path or device id), `409` (a launch is already in progress), `503` (a remote worker
+could not be started, or the estimator failed).
+
 ### `POST /control/launch`
 
 Starts loading and returns immediately with `202 {"ok": true, "accepted": true}`; poll `/control/state`

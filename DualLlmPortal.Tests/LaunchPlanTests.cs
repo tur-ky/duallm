@@ -147,4 +147,17 @@ public class LaunchPlanTests
 
         Assert.Null(LaunchPlan.Validate(TwoMachines(), Select(layers, "localGpu", "workerRam")));
     }
+
+    [Fact]
+    public void Arch_extra_args_apply_only_to_matching_architecture()
+    {
+        var config = TwoMachines();
+        config.LlamaServer.ArchExtraArgs["gemma4"] = "--chat-template-file gemma4.jinja";
+
+        var gemmaArgs = LaunchPlan.Build(config, Select("localGpu")).BuildArguments(Model, 4096, false, modelArchitecture: "GEMMA4");
+        var qwenArgs = LaunchPlan.Build(config, Select("localGpu")).BuildArguments(Model, 4096, false, modelArchitecture: "qwen4exp");
+
+        Assert.Contains("--chat-template-file gemma4.jinja", gemmaArgs);
+        Assert.DoesNotContain("--chat-template-file gemma4.jinja", qwenArgs);
+    }
 }

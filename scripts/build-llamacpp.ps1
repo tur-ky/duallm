@@ -62,7 +62,8 @@ if ($Ref) {
 Write-Host ('Building llama.cpp at ' + (git -C $source rev-parse --short HEAD))
 
 $build = Join-Path $source 'build'
-$configure = @('-S', $source, '-B', $build, '-DGGML_CUDA=ON', '-DGGML_RPC=ON', "-DCMAKE_CUDA_ARCHITECTURES=$CudaArchitectures") + $ExtraCMakeArgs
+# Windows defaults to a 1 MB PE stack, which overflows on deep multi-device RPC graphs (e.g. qwen4exp).
+$configure = @('-S', $source, '-B', $build, '-DGGML_CUDA=ON', '-DGGML_RPC=ON', "-DCMAKE_CUDA_ARCHITECTURES=$CudaArchitectures", '-DCMAKE_EXE_LINKER_FLAGS=/STACK:16777216') + $ExtraCMakeArgs
 cmake @configure
 if ($LASTEXITCODE -ne 0) { throw 'cmake configure failed.' }
 

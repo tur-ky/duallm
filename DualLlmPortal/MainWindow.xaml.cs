@@ -1287,7 +1287,8 @@ namespace DualLlmPortal
 
             Shell.ApplyCudaEnvironment(startInfo.EnvironmentVariables, _config.LlamaServer, plan.CudaVisibleDevices);
 
-            var args = plan.BuildArguments(modelPath, contextSize, jinja, mmprojPath, draftPath);
+            var modelArchitecture = GgufMetadata.TryRead(modelPath)?.Architecture;
+            var args = plan.BuildArguments(modelPath, contextSize, jinja, mmprojPath, draftPath, modelArchitecture);
             startInfo.Arguments = args;
 
             lock (_localServerLog)
@@ -1830,6 +1831,157 @@ __UPSERTS__
             _selectedModelPath = model.Path;
             return null;
         }
+
+        /// <summary>
+        /// POST /control/fit: the same fit the setup page runs for its context list, for an explicit
+        /// model and device set, so a client can size each launch to what actually fits instead of
+        /// pinning one value for every arrangement of GPUs.
+        ///
+        /// Read-only with respect to the page: it does not move the model selection or the context
+        /// choice, and it does not touch _setupContextSize. Remote workers it starts are the ones the
+        /// launch that follows reuses, so nothing extra is started just to answer this.
+        /// </summary>
+        internal async Task<(int Status, string Json)> EstimateApiFitAsync(string modelPath, JsonElement? devices, string? mmproj = null)
+        {
+            if (_apiLaunchBusy)
+            {
+                return (409, ApiErrorJson("launch already in progress"));
+            }
+
+            var model = _models.FirstOrDefault(m =>
+                string.Equals(m.Path, modelPath, StringComparison.OrdinalIgnoreCase));
+            if (model == null)
+            {
+                return (400, ApiErrorJson($"path is not one of the scanned models: {modelPath}"));
+            }
+
+            // Default to the ticked set, then replace it wholesale when the caller names one, so a fit
+            // can be asked for a set the page has not been switched to yet.
+            var selection = new LaunchSelection
+            {
+                DeviceIds = new HashSet<string>(_selectedDevices),
+                ExpertLayers = new Dictionary<string, int>(_expertLayers),
+            };
+
+            if (devices.HasValue)
+            {
+                if (devices.Value.ValueKind != JsonValueKind.Object)
+                {
+                    return (400, ApiErrorJson("devices must be an object"));
+                }
+
+                selection.DeviceIds.Clear();
+                foreach (var property in devices.Value.EnumerateObject())
+                {
+                    if (_config.FindDevice(property.Name) == null)
+                    {
+                        return (400, ApiErrorJson($"unknown device id: {property.Name}"));
+                    }
+
+                    switch (property.Value.ValueKind)
+                    {
+                        case JsonValueKind.True:
+                            selection.DeviceIds.Add(property.Name);
+                            break;
+                        case JsonValueKind.False:
+                            selection.DeviceIds.Remove(property.Name);
+                            break;
+                        default:
+                            return (400, ApiErrorJson($"{property.Name} must be a boolean"));
+                    }
+                }
+            }
+
+            if (selection.DeviceIds.Count == 0 ||
+                !_config.Devices.Any(d => selection.DeviceIds.Contains(d.Id)))
+            {
+                return (400, ApiErrorJson("no devices selected"));
+            }
+
+            var plan = LaunchPlan.Build(_config, selection);
+            var trainingContext = GgufMetadata.TryRead(model.Path)?.TrainingContext ?? 0;
+
+            // Reserve VRAM for an attached vision projector (--mmproj), which llama-fit-params does not measure.
+            double mmprojMib = 0;
+            if (!string.IsNullOrWhiteSpace(mmproj))
+            {
+                var resolvedMmproj = Path.IsPathRooted(mmproj)
+                    ? Path.GetFullPath(mmproj)
+                    : Path.GetFullPath(Path.Combine(ModelsDir, mmproj));
+                if (File.Exists(resolvedMmproj))
+                {
+                    mmprojMib = new FileInfo(resolvedMmproj).Length / (1024.0 * 1024.0);
+                }
+            }
+            var firstGpuId = plan.Devices.FirstOrDefault(p => !p.Config.IsRam)?.Config.Id;
+
+            // Same names, margins and ordering the launch will use, so the numbers describe the run
+            // that follows rather than a different arrangement of the same cards.
+            var byName = plan.Devices.ToDictionary(p => p.Name, p => new EstimatorDevice
+            {
+                Name = p.Name,
+                Label = p.Config.Label,
+                MarginMib = p.Config.EffectiveMarginMib + (p.Config.Id == firstGpuId ? mmprojMib : 0),
+                IsRam = p.Config.IsRam,
+            });
+            var estimateDevices = plan.Devices.Select(p => byName[p.Name]).ToList();
+
+            try
+            {
+                foreach (var planned in plan.Devices.Where(d => !d.Config.IsLocal))
+                {
+                    await _workers.EnsureRunningAsync(planned.Config);
+                }
+            }
+            catch (Exception ex)
+            {
+                return (503, ApiErrorJson(
+                    $"could not start a remote worker to measure its devices: {ex.Message.Split('.')[0]}"));
+            }
+
+            await PopulateFreeVramAsync(plan, byName);
+
+            var estimate = await ContextEstimator.EstimateAsync(
+                FitParamsExecutable, model.Path, estimateDevices, plan.RpcEndpoints,
+                _config.LlamaServer, plan.CudaVisibleDevices, CancellationToken.None);
+
+            if (estimate.Error != null)
+            {
+                return (503, ApiErrorJson(estimate.Error));
+            }
+
+            // The setup page's ceiling rule: with RAM overflow the model's own training context is the
+            // only real bound, otherwise it is what fits in VRAM.
+            var ceiling = plan.UsesLocalRam && trainingContext > 0
+                ? (int)trainingContext
+                : estimate.MaxContext;
+            if (ceiling > 1_048_576 && trainingContext == 0)
+            {
+                // A selection with no VRAM device estimates int.MaxValue; nothing useful to offer back.
+                ceiling = 1_048_576;
+            }
+
+            var options = ContextEstimator.BuildOptions(ceiling, trainingContext);
+
+            return (200, JsonSerializer.Serialize(new
+            {
+                ok = true,
+                apiVersion = ControlApi.ApiVersion,
+                modelPath = model.Path,
+                trainingContext,
+                fitContext = estimate.MaxContext,
+                ceiling,
+                maxContext = options.Count > 0 ? options[^1] : 0,
+                options,
+                limitingDevice = estimate.LimitingDevice,
+                kibPerToken = estimate.KibPerToken,
+                useLocalRam = plan.UsesLocalRam,
+                deviceIds = plan.Devices.Select(d => d.Config.Id).ToArray(),
+            }));
+        }
+
+        private static string ApiErrorJson(string message)
+            => JsonSerializer.Serialize(new { ok = false, error = message });
 
         /// <summary>
         /// POST /control/launch validation + start. Mirrors every check LaunchSelectedAsync makes
