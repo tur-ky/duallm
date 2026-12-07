@@ -16,6 +16,7 @@
     "kvCacheType": "q8_0"
     // "cudaPath": "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v13.0",  // default: this PC's CUDA_PATH
     // "extraArgs": "--no-webui"                                                    // appended to every launch
+    // "archExtraArgs": { "gemma4": "--chat-template-file C:\\templates\\gemma4.jinja" } // appended only for that GGUF architecture
   },
 
   // Loopback HTTP API other programs can use to load models (docs/CONTROL_API.md).

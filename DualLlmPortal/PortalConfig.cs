@@ -308,6 +308,9 @@ public sealed class LlamaServerConfig
 
     /// <summary>Extra command-line text appended to every llama-server launch.</summary>
     public string ExtraArgs { get; set; } = "";
+
+    /// <summary>Extra command-line text appended only when the model's GGUF architecture matches.</summary>
+    public Dictionary<string, string> ArchExtraArgs { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
 public sealed class ControlApiConfig

@@ -20,6 +20,12 @@ namespace DualLlmPortal
         public JsonElement? Devices { get; set; }
         public int? ContextSize { get; set; }
 
+        /// <summary>Optional vision projector (a .gguf file whose name contains "mmproj") to load with --mmproj.</summary>
+        public string? Mmproj { get; set; }
+
+        /// <summary>Optional MTP draft/assistant model for speculative decoding, loaded with --model-draft.</summary>
+        public string? Draft { get; set; }
+
         /// <summary>{"&lt;ram device id&gt;": layers}: MoE expert layers to place on each RAM device.</summary>
         public JsonElement? ExpertLayers { get; set; }
     }
@@ -36,7 +42,7 @@ namespace DualLlmPortal
     /// </summary>
     internal sealed class ControlApi : IDisposable
     {
-        private const int ApiVersion = 1;
+        internal const int ApiVersion = 1;
 
         private readonly MainWindow _owner;
         private readonly Dispatcher _dispatcher;
@@ -203,6 +209,13 @@ namespace DualLlmPortal
                         }
                         return await HandleSelectAsync(body);
 
+                    case "/control/fit":
+                        if (method != "POST")
+                        {
+                            return (405, ErrorJson($"method {method} is not allowed for {path}"));
+                        }
+                        return await HandleFitAsync(body);
+
                     case "/control/launch":
                         if (method != "POST")
                         {
@@ -333,6 +346,56 @@ namespace DualLlmPortal
             return (200, await BuildStateJsonAsync());
         }
 
+        /// <summary>
+        /// POST /control/fit: size a model on an explicit device set with the same estimator the setup
+        /// page uses. Answers {"ok":true,"maxContext":…,"options":[…],…} or an error object.
+        /// </summary>
+        private async Task<(int Status, string Json)> HandleFitAsync(string body)
+        {
+            if (!TryParseJsonObject(body, out var root))
+            {
+                return (400, ErrorJson("body must be a JSON object like {\"path\":\"...\"}"));
+            }
+
+            if (!root.TryGetProperty("path", out var pathElement) ||
+                pathElement.ValueKind != JsonValueKind.String ||
+                string.IsNullOrWhiteSpace(pathElement.GetString()))
+            {
+                return (400, ErrorJson("body must contain a non-empty \"path\" string"));
+            }
+
+            JsonElement? devices = null;
+            if (root.TryGetProperty("devices", out var devicesElement) &&
+                devicesElement.ValueKind != JsonValueKind.Null)
+            {
+                if (devicesElement.ValueKind != JsonValueKind.Object)
+                {
+                    return (400, ErrorJson("devices must be an object like {\"<device id>\":true}"));
+                }
+
+                devices = devicesElement.Clone();
+            }
+
+            string? mmproj = null;
+            if (root.TryGetProperty("mmproj", out var mmprojElement) &&
+                mmprojElement.ValueKind != JsonValueKind.Null)
+            {
+                if (mmprojElement.ValueKind != JsonValueKind.String)
+                {
+                    return (400, ErrorJson("mmproj must be a string"));
+                }
+
+                mmproj = mmprojElement.GetString();
+            }
+
+            var path = pathElement.GetString()!;
+            // The estimate starts remote workers and measures free VRAM, so it runs on the UI thread
+            // like every other state reader. InvokeAsync hands back the Task; awaiting it here keeps
+            // the HTTP handler off the dispatcher while the fit runs.
+            var task = await _dispatcher.InvokeAsync(() => _owner.EstimateApiFitAsync(path, devices, mmproj));
+            return await task;
+        }
+
         private async Task<(int Status, string Json)> HandleLaunchAsync(string body)
         {
             var parseError = TryParseLaunchOptions(body, out var options);
@@ -435,6 +498,24 @@ namespace DualLlmPortal
                 var intError = ReadOptionalInt(root, "contextSize", out var contextSize);
                 if (intError != null) return intError;
                 parsed.ContextSize = contextSize;
+
+                if (root.TryGetProperty("mmproj", out var mmproj) && mmproj.ValueKind != JsonValueKind.Null)
+                {
+                    if (mmproj.ValueKind != JsonValueKind.String)
+                    {
+                        return "mmproj must be a string";
+                    }
+                    parsed.Mmproj = mmproj.GetString();
+                }
+
+                if (root.TryGetProperty("draft", out var draft) && draft.ValueKind != JsonValueKind.Null)
+                {
+                    if (draft.ValueKind != JsonValueKind.String)
+                    {
+                        return "draft must be a string";
+                    }
+                    parsed.Draft = draft.GetString();
+                }
 
                 if (root.TryGetProperty("expertLayers", out var expertLayers) && expertLayers.ValueKind != JsonValueKind.Null)
                 {
