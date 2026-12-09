@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -49,7 +50,7 @@ namespace DualLlmPortal
         private readonly int _port;
         private readonly CancellationTokenSource _cts = new();
 
-        private HttpListener? _listener;
+        private TcpListener? _listener;
 
         // Only ever used for the optional health probe behind /control/state when phase=ready.
         private static readonly HttpClient HealthClient = new() { Timeout = TimeSpan.FromSeconds(1) };
@@ -67,9 +68,8 @@ namespace DualLlmPortal
         {
             try
             {
-                var listener = new HttpListener();
-                // The prefix must end with '/' for HttpListener to accept it.
-                listener.Prefixes.Add($"http://127.0.0.1:{_port}/");
+                // Plain loopback TcpListener avoids Windows HTTP.sys ("The handle is invalid") failures.
+                var listener = new TcpListener(IPAddress.Loopback, _port);
                 listener.Start();
                 _listener = listener;
                 _ = Task.Run(() => AcceptLoopAsync(listener, _cts.Token));
@@ -77,7 +77,7 @@ namespace DualLlmPortal
             }
             catch (Exception ex)
             {
-                try { _listener?.Close(); } catch { }
+                try { _listener?.Stop(); } catch { }
                 _listener = null;
                 Log($"control API could not bind 127.0.0.1:{_port}: {ex.Message}");
             }
@@ -87,7 +87,6 @@ namespace DualLlmPortal
         {
             try { _cts.Cancel(); } catch { }
             try { _listener?.Stop(); } catch { }
-            try { _listener?.Close(); } catch { }
             _listener = null;
         }
 
@@ -107,65 +106,163 @@ namespace DualLlmPortal
 
         // ---------------------------------------------------------------- listener loop
 
-        private async Task AcceptLoopAsync(HttpListener listener, CancellationToken token)
+        private async Task AcceptLoopAsync(TcpListener listener, CancellationToken token)
         {
             while (!token.IsCancellationRequested)
             {
-                HttpListenerContext context;
+                TcpClient client;
                 try
                 {
-                    context = await listener.GetContextAsync();
+                    client = await listener.AcceptTcpClientAsync(token);
                 }
                 catch
                 {
                     break; // listener stopped, or the process is shutting down
                 }
 
-                _ = Task.Run(() => HandleContextAsync(context));
+                _ = Task.Run(() => HandleClientAsync(client));
             }
         }
 
-        private async Task HandleContextAsync(HttpListenerContext context)
+        private async Task HandleClientAsync(TcpClient client)
         {
-            try
+            using (client)
             {
-                var method = (context.Request.HttpMethod ?? "GET").ToUpperInvariant();
-                var path = context.Request.Url?.AbsolutePath ?? "/";
-
-                string body = "";
-                if (context.Request.HasEntityBody)
-                {
-                    using var reader = new StreamReader(context.Request.InputStream, Encoding.UTF8);
-                    body = await reader.ReadToEndAsync();
-                }
-
-                var (status, json) = await DispatchAsync(method, path, body);
-                var bytes = Encoding.UTF8.GetBytes(json);
-
-                context.Response.StatusCode = status;
-                if (status != 204)
-                {
-                    context.Response.ContentType = "application/json; charset=utf-8";
-                    context.Response.ContentLength64 = bytes.Length;
-                    await context.Response.OutputStream.WriteAsync(bytes, 0, bytes.Length);
-                }
-            }
-            catch
-            {
+                NetworkStream? stream = null;
                 try
                 {
-                    var bytes = Encoding.UTF8.GetBytes(ErrorJson("internal control API error"));
-                    context.Response.StatusCode = 500;
-                    context.Response.ContentType = "application/json; charset=utf-8";
-                    context.Response.ContentLength64 = bytes.Length;
-                    context.Response.OutputStream.Write(bytes, 0, bytes.Length);
+                    client.ReceiveTimeout = 15000;
+                    client.SendTimeout = 15000;
+                    stream = client.GetStream();
+
+                    var parsed = await ReadHttpRequestAsync(stream);
+                    if (parsed == null)
+                    {
+                        return;
+                    }
+
+                    var (method, path, body) = parsed.Value;
+                    var (status, json) = await DispatchAsync(method, path, body);
+                    await WriteHttpResponseAsync(stream, status, json);
                 }
-                catch { }
+                catch
+                {
+                    if (stream != null)
+                    {
+                        try
+                        {
+                            await WriteHttpResponseAsync(stream, 500, ErrorJson("internal control API error"));
+                        }
+                        catch { }
+                    }
+                }
             }
-            finally
+        }
+
+        private static async Task<(string Method, string Path, string Body)?> ReadHttpRequestAsync(NetworkStream stream)
+        {
+            var headerBytes = new List<byte>(1024);
+            var single = new byte[1];
+            int matchCount = 0;
+            while (headerBytes.Count < 64 * 1024)
             {
-                try { context.Response.Close(); } catch { }
+                var read = await stream.ReadAsync(single, 0, 1);
+                if (read == 0)
+                {
+                    return null;
+                }
+                var b = single[0];
+                headerBytes.Add(b);
+                if ((matchCount == 0 && b == '\r') ||
+                    (matchCount == 1 && b == '\n') ||
+                    (matchCount == 2 && b == '\r') ||
+                    (matchCount == 3 && b == '\n'))
+                {
+                    matchCount++;
+                    if (matchCount == 4) break;
+                }
+                else
+                {
+                    matchCount = b == '\r' ? 1 : 0;
+                }
             }
+            if (matchCount != 4) return null;
+
+            var headerText = Encoding.ASCII.GetString(headerBytes.ToArray());
+            var lines = headerText.Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+            if (lines.Length == 0) return null;
+
+            var requestParts = lines[0].Split(' ', 3);
+            if (requestParts.Length < 2) return null;
+
+            var method = requestParts[0].Trim().ToUpperInvariant();
+            var rawTarget = requestParts[1].Trim();
+            var queryIndex = rawTarget.IndexOf('?');
+            var path = queryIndex >= 0 ? rawTarget[..queryIndex] : rawTarget;
+
+            int contentLength = 0;
+            for (int i = 1; i < lines.Length; i++)
+            {
+                var colon = lines[i].IndexOf(':');
+                if (colon <= 0) continue;
+                var name = lines[i][..colon].Trim();
+                if (string.Equals(name, "Content-Length", StringComparison.OrdinalIgnoreCase) &&
+                    int.TryParse(lines[i][(colon + 1)..].Trim(), out var len) && len > 0)
+                {
+                    contentLength = Math.Min(len, 4 * 1024 * 1024);
+                }
+            }
+
+            string body = "";
+            if (contentLength > 0)
+            {
+                var buf = new byte[contentLength];
+                int offset = 0;
+                while (offset < contentLength)
+                {
+                    var n = await stream.ReadAsync(buf, offset, contentLength - offset);
+                    if (n == 0) break;
+                    offset += n;
+                }
+                body = Encoding.UTF8.GetString(buf, 0, offset);
+            }
+
+            return (method, path, body);
+        }
+
+        private static async Task WriteHttpResponseAsync(NetworkStream stream, int status, string json)
+        {
+            var reason = status switch
+            {
+                200 => "OK",
+                202 => "Accepted",
+                204 => "No Content",
+                400 => "Bad Request",
+                404 => "Not Found",
+                405 => "Method Not Allowed",
+                409 => "Conflict",
+                500 => "Internal Server Error",
+                503 => "Service Unavailable",
+                _ => "OK",
+            };
+
+            if (status == 204)
+            {
+                var emptyHead = Encoding.ASCII.GetBytes($"HTTP/1.1 204 {reason}\r\nConnection: close\r\n\r\n");
+                await stream.WriteAsync(emptyHead, 0, emptyHead.Length);
+                await stream.FlushAsync();
+                return;
+            }
+
+            var bytes = Encoding.UTF8.GetBytes(json);
+            var head = Encoding.ASCII.GetBytes(
+                $"HTTP/1.1 {status} {reason}\r\n" +
+                "Content-Type: application/json; charset=utf-8\r\n" +
+                $"Content-Length: {bytes.Length}\r\n" +
+                "Connection: close\r\n\r\n");
+            await stream.WriteAsync(head, 0, head.Length);
+            await stream.WriteAsync(bytes, 0, bytes.Length);
+            await stream.FlushAsync();
         }
 
         // ---------------------------------------------------------------- routing

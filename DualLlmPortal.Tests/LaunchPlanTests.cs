@@ -160,4 +160,17 @@ public class LaunchPlanTests
         Assert.Contains("--chat-template-file gemma4.jinja", gemmaArgs);
         Assert.DoesNotContain("--chat-template-file gemma4.jinja", qwenArgs);
     }
+
+    [Fact]
+    public void Tensor_split_follows_device_order_and_ignores_single_gpu()
+    {
+        Assert.Null(LaunchPlan.BuildTensorSplit(new[] { (false, 9000.0) }));
+        Assert.Null(LaunchPlan.BuildTensorSplit(new[] { (false, 9000.0), (false, -1.0) }));
+        Assert.Equal("8454,7143,7184", LaunchPlan.BuildTensorSplit(new[] { (false, 8966.2), (false, 7142.8), (false, 7184.0) }));
+        Assert.Equal("8454,7143,0", LaunchPlan.BuildTensorSplit(new[] { (false, 8966.0), (false, 7143.0), (true, 0.0) }));
+
+        var args = LaunchPlan.Build(TwoMachines(), Select("localGpu", "gpuA"))
+            .BuildArguments(Model, 4096, false, tensorSplit: "8966,7143");
+        Assert.Contains("--device CUDA0,RPC0 -ts 8966,7143", args);
+    }
 }

@@ -136,9 +136,40 @@ public sealed class LaunchPlan
         return null;
     }
 
+    /// <summary>
+    /// Computes a llama.cpp <c>-ts</c> split proportional to each GPU's usable memory (<paramref name="usableMib"/>),
+    /// discounting the first GPU by 512 MiB so non-split tensors (output/token_embd) do not crowd it, and
+    /// reserving 0 for RAM devices. Returns null when fewer than two GPUs are selected or any GPU lacks a reading.
+    /// </summary>
+    public static string? BuildTensorSplit(IReadOnlyList<(bool IsRam, double UsableMib)> devices)
+    {
+        if (devices.Count(d => !d.IsRam) < 2)
+        {
+            return null;
+        }
+        if (devices.Any(d => !d.IsRam && d.UsableMib <= 0))
+        {
+            return null;
+        }
+
+        var firstGpuSeen = false;
+        return string.Join(",", devices.Select(d =>
+        {
+            if (d.IsRam) return "0";
+            var weight = d.UsableMib;
+            if (!firstGpuSeen)
+            {
+                firstGpuSeen = true;
+                if (weight > 512) weight = Math.Max(512, weight - 512);
+            }
+            return Math.Max(1, (long)Math.Round(weight)).ToString();
+        }));
+    }
+
     /// <summary>The llama-server command line, in the order llama.cpp needs it.</summary>
     public string BuildArguments(string modelPath, int contextSize, bool jinja, string? mmprojPath = null,
-                                 string? draftPath = null, string? modelArchitecture = null)
+                                 string? draftPath = null, string? modelArchitecture = null,
+                                 string? tensorSplit = null)
     {
         var llama = _config.LlamaServer;
 
@@ -175,6 +206,11 @@ public sealed class LaunchPlan
         args.Append(Devices.Count > 0
             ? $" --device {string.Join(",", Devices.Select(d => d.Name))}"
             : " --device none");
+
+        if (!string.IsNullOrWhiteSpace(tensorSplit))
+        {
+            args.Append($" -ts {tensorSplit.Trim()}");
+        }
 
         // -ncmoe moves just the expert tensors of the first N layers to this PC's RAM, rather than
         // whole layers the way a lower -ngl would. An offloaded layer reads all of its experts per
