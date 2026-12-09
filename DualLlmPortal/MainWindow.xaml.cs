@@ -1115,9 +1115,33 @@ namespace DualLlmPortal
                 cancel.ThrowIfCancellationRequested();
             }
 
+            string? tensorSplit = null;
+            if (plan.Devices.Count(d => !d.Config.IsRam) > 1)
+            {
+                double mmprojMib = 0;
+                if (!string.IsNullOrWhiteSpace(mmprojPath) && File.Exists(mmprojPath))
+                {
+                    mmprojMib = new FileInfo(mmprojPath).Length / (1024.0 * 1024.0);
+                }
+                var firstGpuId = plan.Devices.FirstOrDefault(p => !p.Config.IsRam)?.Config.Id;
+                var byName = plan.Devices.ToDictionary(p => p.Name, p => new EstimatorDevice
+                {
+                    Name = p.Name,
+                    Label = p.Config.Label,
+                    MarginMib = p.Config.EffectiveMarginMib + (p.Config.Id == firstGpuId ? mmprojMib : 0),
+                    IsRam = p.Config.IsRam,
+                });
+                await PopulateFreeVramAsync(plan, byName);
+                cancel.ThrowIfCancellationRequested();
+                tensorSplit = LaunchPlan.BuildTensorSplit(
+                    plan.Devices.Select(p => byName[p.Name])
+                        .Select(d => (d.IsRam, d.FreeMib >= 0 ? d.FreeMib - d.MarginMib : -1))
+                        .ToList());
+            }
+
             status("Starting local llama-server...");
             cancel.ThrowIfCancellationRequested();
-            StartLocalServer(plan, modelPath, contextSize, jinja, mmprojPath, draftPath);
+            StartLocalServer(plan, modelPath, contextSize, jinja, mmprojPath, draftPath, tensorSplit);
 
             status("Waiting for the model to load...");
             // Any remote device means the weights cross the network, so the long budget applies.
@@ -1266,7 +1290,7 @@ namespace DualLlmPortal
         // =====================================================================================
 
         private void StartLocalServer(LaunchPlan plan, string modelPath, int contextSize, bool jinja,
-                                      string? mmprojPath = null, string? draftPath = null)
+                                      string? mmprojPath = null, string? draftPath = null, string? tensorSplit = null)
         {
             var executable = LocalServerExecutable;
             if (!File.Exists(executable))
@@ -1288,7 +1312,7 @@ namespace DualLlmPortal
             Shell.ApplyCudaEnvironment(startInfo.EnvironmentVariables, _config.LlamaServer, plan.CudaVisibleDevices);
 
             var modelArchitecture = GgufMetadata.TryRead(modelPath)?.Architecture;
-            var args = plan.BuildArguments(modelPath, contextSize, jinja, mmprojPath, draftPath, modelArchitecture);
+            var args = plan.BuildArguments(modelPath, contextSize, jinja, mmprojPath, draftPath, modelArchitecture, tensorSplit);
             startInfo.Arguments = args;
 
             lock (_localServerLog)

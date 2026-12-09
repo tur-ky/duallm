@@ -140,15 +140,18 @@ namespace DualLlmPortal
                 return new ContextEstimate { MaxContext = int.MaxValue };
             }
 
+            var tensorSplit = LaunchPlan.BuildTensorSplit(
+                devices.Select(d => (d.IsRam, d.FreeMib >= 0 ? d.FreeMib - d.MarginMib : -1)).ToList());
+
             var low = await RunProbeAsync(fitParamsExe, modelPath, devices, rpcEndpoints, llama,
-                                          cudaVisibleDevices, ProbeLow, cancel);
+                                          cudaVisibleDevices, ProbeLow, tensorSplit, cancel);
             if (low == null)
             {
                 return new ContextEstimate { Error = "llama-fit-params did not report any device memory" };
             }
 
             var high = await RunProbeAsync(fitParamsExe, modelPath, devices, rpcEndpoints, llama,
-                                           cudaVisibleDevices, ProbeHigh, cancel);
+                                           cudaVisibleDevices, ProbeHigh, tensorSplit, cancel);
             if (high == null)
             {
                 return new ContextEstimate { Error = "llama-fit-params did not report any device memory" };
@@ -216,6 +219,7 @@ namespace DualLlmPortal
             LlamaServerConfig llama,
             string cudaVisibleDevices,
             int contextSize,
+            string? tensorSplit,
             CancellationToken cancel)
         {
             // Mirrors the launch command line so the estimate describes the run that will follow:
@@ -230,6 +234,10 @@ namespace DualLlmPortal
                 args.Append($" --rpc {string.Join(",", rpcEndpoints)}");
             }
             args.Append($" --device {string.Join(",", devices.Select(d => d.Name))}");
+            if (!string.IsNullOrWhiteSpace(tensorSplit))
+            {
+                args.Append($" -ts {tensorSplit.Trim()}");
+            }
 
             var startInfo = new ProcessStartInfo
             {
