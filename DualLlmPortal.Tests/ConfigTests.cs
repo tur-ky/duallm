@@ -92,6 +92,82 @@ public class ConfigTests : IDisposable
         Assert.NotEmpty(config.Hosts);
     }
 
+    [Theory]
+    [InlineData("")]                             // a config written before there were any
+    [InlineData("""  "optimizations": {},  """)]
+    [InlineData("""  "optimizations": null,  """)]
+    public void Optimizations_are_on_unless_the_config_says_otherwise(string section)
+    {
+        var path = Write($$"""
+            {
+              "llamaServer": { {{section}} "kvCacheType": "q8_0", "extraArgs": "--no-webui" },
+              "devices": [ { "id": "gpu0", "type": "gpu", "label": "GPU 0", "default": true } ],
+            }
+            """);
+
+        var config = PortalConfig.Load(path, out var problems);
+
+        Assert.Empty(problems);
+        Assert.True(config.LlamaServer.Optimizations.Enabled);
+        Assert.True(OptimizationSettings.Resolve(config.LlamaServer).UnifiedRpcPerHost);
+        Assert.Equal("--no-webui", config.LlamaServer.ExtraArgs);
+    }
+
+    [Fact]
+    public void Every_optimization_can_be_set_from_the_config()
+    {
+        var path = Write("""
+            {
+              "llamaServer": { "optimizations": {
+                "enabled": true, "unifiedRpcPerHost": false, "autoPruneDevices": false,
+                "kvCacheTypeK": "f16", "kvCacheTypeV": "q4_0",
+                "moeCacheMode": "4096", "moeCacheCpuShare": 0.25, "speculativeMode": "ngram-mod", "draftDevice": "gpu0",
+                "parallelSlots": 1, "cacheReuse": 0, "ctxCheckpoints": 8, "cacheRamMib": -1,
+                "splitMode": "row", "batchSize": 4096, "ubatchSize": 1024,
+              } },
+              "devices": [ { "id": "gpu0", "type": "gpu", "label": "GPU 0", "default": true } ],
+            }
+            """);
+
+        var settings = OptimizationSettings.Resolve(PortalConfig.Load(path, out var problems).LlamaServer);
+
+        Assert.Empty(problems);
+        Assert.Equal("-ctk f16 -ctv q4_0 -np 1 -b 4096 -ub 1024", settings.MemoryArguments);
+        Assert.Equal("--kv-unified --ctx-checkpoints 8 --cache-ram -1", settings.ServerArguments);
+        Assert.Equal((4096, 0.25), (settings.MoeCacheMib, settings.MoeCacheCpuShare));
+        Assert.False(settings.UnifiedRpcPerHost || settings.AutoPruneDevices);
+        Assert.Equal(("ngram-mod", "gpu0", "row"), (settings.SpeculativeMode, settings.DraftDevice, settings.SplitMode));
+    }
+
+    [Fact]
+    public void Validate_names_the_optimization_that_is_wrong()
+    {
+        var config = TwoMachines();
+        config.LlamaServer.Optimizations = new OptimizationsConfig
+        {
+            MoeCacheMode = "lots", MoeCacheCpuShare = 2, SpeculativeMode = "fast", SplitMode = "diagonal",
+            ParallelSlots = 0, CacheReuse = -1, KvCacheTypeV = " ",
+        };
+
+        var problems = config.Validate();
+
+        foreach (var field in new[] { "moeCacheMode", "moeCacheCpuShare", "speculativeMode", "splitMode", "parallelSlots", "cacheReuse", "kvCacheTypeV" })
+        {
+            Assert.Contains(problems, p => p.Contains($"llamaServer.optimizations.{field}"));
+        }
+    }
+
+    [Fact]
+    public void A_generated_config_does_not_freeze_the_optimization_defaults()
+    {
+        var path = Path.Combine(_dir, PortalConfig.FileName);
+        PortalConfig.Load(path, out _);
+
+        // Values written here would keep applying after a release tunes its defaults.
+        Assert.DoesNotContain("parallelSlots", File.ReadAllText(path));
+        Assert.DoesNotContain("kvCacheTypeK", File.ReadAllText(path));
+    }
+
     [Fact]
     public void Relative_paths_resolve_against_the_home_folder_and_absolute_ones_are_kept()
     {

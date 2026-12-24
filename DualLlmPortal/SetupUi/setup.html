@@ -32,6 +32,11 @@
   .ctxchip { display: inline-flex; align-items: center; height: 22px; padding: 0 9px; border-radius: 5px; font-size: 11px; font-weight: 700; user-select: none; }
   .numbox { width: 58px; background: #121212; color: #EDEDED; border: 1px solid #2E2E2E; border-radius: 5px; padding: 3px 8px; font-size: 11px; text-align: right; outline: none; }
   .numbox:focus { border-color: #D97757; }
+  .switch { position: relative; width: 34px; height: 19px; flex-shrink: 0; padding: 0; border-radius: 10px; border: 1px solid #3A3A3A; background: #232323; cursor: pointer; transition: background .15s, border-color .15s; }
+  .switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 13px; height: 13px; border-radius: 50%; background: #9A9A9A; transition: transform .15s, background .15s; }
+  .switch[aria-checked=true] { background: #D97757; border-color: #D97757; }
+  .switch[aria-checked=true]::after { transform: translateX(15px); background: #121212; }
+  .switch:focus-visible { outline: 2px solid #F0B99C; outline-offset: 2px; }
 </style>
 </head>
 <body>
@@ -69,6 +74,14 @@
     <div class="scrollpane" style="width:400px; flex-shrink:0; display:flex; flex-direction:column; gap:14px; min-height:0;">
       <div id="devicesCard" class="card" style="padding:14px 16px;"></div>
       <div id="ctxCard" class="card" style="padding:14px 16px;"></div>
+      <div class="card" style="padding:12px 16px; display:flex; align-items:center; gap:14px;">
+        <div style="flex:1; min-width:0;">
+          <div id="optLabel" style="font-size:12.5px; font-weight:600;">GPU optimizations</div>
+          <div id="optCaption" style="font-size:10px; color:#9A9A9A; margin-top:4px; line-height:1.5;"></div>
+        </div>
+        <button id="optSwitch" class="switch" type="button" role="switch" aria-checked="true" aria-labelledby="optLabel" aria-describedby="optCaption" data-act="opt"
+                title="Turn off to launch plain llama.cpp on every ticked device, for example to compare or to rule an optimization out"></button>
+      </div>
       <div id="integRow" class="card" style="padding:12px 16px; display:flex; align-items:center; gap:16px;"></div>
       <div id="advWrap"></div>
     </div>
@@ -98,6 +111,7 @@ var S = {
   modalOpen: false,
   advancedOpen: false, infoOpen: false,
   cache: [],              // [{id,label,available,usedBytes,freeBytes,clearing}]
+  optimizations: { on: true, caption: "" },
   releasing: false, releaseMsg: ""
 };
 
@@ -306,6 +320,11 @@ function renderCtx() {
     '<div style="font-size:10px; color:#6E6E6E; margin-top:8px;">' + esc(caption) + "</div>";
 }
 
+function renderOptimizations() {
+  document.getElementById("optSwitch").setAttribute("aria-checked", S.optimizations.on ? "true" : "false");
+  document.getElementById("optCaption").textContent = S.optimizations.caption;
+}
+
 function renderInteg() {
   var el = document.getElementById("integRow");
   var count = S.integrations.filter(function (i) { return i.on; }).length;
@@ -431,6 +450,7 @@ function render() {
   renderList();
   renderDevices();
   renderCtx();
+  renderOptimizations();
   renderInteg();
   renderAdvanced();
   renderBottom();
@@ -468,6 +488,10 @@ function onAction(act, node) {
   } else if (act === "ctx") {
     var v = parseInt(node.getAttribute("data-val"), 10);
     S.contextSize = v; render(); post({ type: "setContext", value: v });
+  } else if (act === "opt") {
+    S.optimizations.on = !S.optimizations.on;
+    S.measuring = true; S.options = null; S.maxContext = null; S.caption = "";
+    render(); post({ type: "setOptimizations", enabled: S.optimizations.on });
   } else if (act === "info") {
     S.infoOpen = !S.infoOpen; renderDevices();
   } else if (act === "adv") {
@@ -529,6 +553,7 @@ window.applyInit = function (d) {
   S.integrations = (d.integrations || []).map(function (i) { return { id: i.id, name: i.name, description: i.description || "", on: !!i.on }; });
   S.problems = d.problems || [];
   S.configPath = d.configPath || "";
+  S.optimizations = d.optimizations || { on: true, caption: "" };
   S.cache = S.hosts.filter(function (h) { return h.hasCache; }).map(function (h) { return { id: h.id, label: h.label, available: false, usedBytes: 0, freeBytes: 0, clearing: false }; });
   S.selectedPath = d.selectedPath || (S.models[0] && S.models[0].path) || null;
   S.options = null; S.maxContext = null; S.caption = "";
@@ -562,6 +587,11 @@ window.applyEstimate = function (d) {
   if (d.caption != null) S.caption = d.caption;
   if (d.options) { S.options = d.options; S.maxContext = d.maxContext; if (typeof d.contextSize === "number") S.contextSize = d.contextSize; }
   render();
+};
+
+window.applyOptimizations = function (d) {
+  S.optimizations = d;
+  renderOptimizations();
 };
 
 window.applyReleased = function (d) {

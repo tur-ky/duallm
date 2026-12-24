@@ -41,6 +41,9 @@ namespace DualLlmPortal
         private readonly HashSet<string> _selectedDevices = new();
         private readonly Dictionary<string, int> _expertLayers = new();
         private readonly HashSet<string> _enabledIntegrations = new();
+        // The page's "GPU optimizations" switch. API launches do not follow it: they name their own mode
+        // or take the configured one.
+        private bool _optimizationsOn = true;
 
         private string? _selectedModelPath;
         private int _setupContextSize = 32768;
@@ -79,6 +82,9 @@ namespace DualLlmPortal
         private string? _apiRunningMmprojPath;
         // MTP draft/assistant model this launch actually ran with (null when no speculative decoding).
         private string? _apiRunningDraftPath;
+        // Mode of the launch in progress or loaded; null while there is none.
+        private bool? _apiLaunchOptimized;
+        private LaunchReport? _apiRunningReport;
         private bool _apiReady;                          // llama-server answered /health for this launch
         private bool _apiLaunchBusy;                     // serialises launches; 409 while true
         // Identity/ownership of the launch task: only the newest launch may clear _apiLaunchBusy.
@@ -164,6 +170,7 @@ namespace DualLlmPortal
             _selectedDevices.Clear();
             _expertLayers.Clear();
             _enabledIntegrations.Clear();
+            _optimizationsOn = _config.LlamaServer.Optimizations.Enabled;
 
             foreach (var device in _config.Devices.Where(d => d.Default))
             {
@@ -180,6 +187,10 @@ namespace DualLlmPortal
             DeviceIds = new HashSet<string>(_selectedDevices),
             ExpertLayers = new Dictionary<string, int>(_expertLayers),
         };
+
+        /// <summary>The optimizations a launch from the setup page gets.</summary>
+        private OptimizationSettings PageOptimizations
+            => OptimizationSettings.Resolve(_config.LlamaServer, new OptimizationOverrides(Enabled: _optimizationsOn));
 
         private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
         {
@@ -242,15 +253,6 @@ namespace DualLlmPortal
         private static bool IsVisionProjector(string path)
             => Path.GetFileName(path).Contains("mmproj", StringComparison.OrdinalIgnoreCase);
 
-        /// <summary>
-        /// True for speculative-decoding draft models (for example a Gemma 4 "assistant" model).
-        /// They hold a few transformer blocks and only make sense beside their base model, so they
-        /// are never offered as chat models.
-        /// </summary>
-        private static bool IsDraftModel(string architecture)
-            => architecture.EndsWith("-assistant", StringComparison.OrdinalIgnoreCase) ||
-               architecture.Contains("mtp", StringComparison.OrdinalIgnoreCase);
-
         private void ScanModels()
         {
             try
@@ -282,11 +284,10 @@ namespace DualLlmPortal
                         continue;
                     }
 
-                    // Draft/assistant models (MTP speculative decoding) are hidden by architecture:
-                    // unlike projectors their names carry no reliable marker, and the GGUF header read
-                    // is cheap because it stops after general.architecture.
+                    // Draft models (speculative decoding) are hidden by what their header says: unlike
+                    // projectors their names carry no reliable marker.
                     var metadata = GgufMetadata.TryRead(file);
-                    if (metadata != null && IsDraftModel(metadata.Architecture))
+                    if (metadata != null && Speculation.IsDraftOnly(metadata))
                     {
                         drafts++;
                         continue;
@@ -506,6 +507,13 @@ namespace DualLlmPortal
                     }
                     break;
 
+                case "setOptimizations":
+                    _optimizationsOn = MsgBool(root, "enabled");
+                    PushOptimizations();
+                    // Cache types and slots differ between the modes, and with them what fits.
+                    ScheduleContextEstimate();
+                    break;
+
                 case "setIntegration":
                     if (root.TryGetProperty("id", out var integrationId) &&
                         _config.Integrations.Any(i => i.Id == integrationId.GetString()))
@@ -615,10 +623,16 @@ namespace DualLlmPortal
                     description = i.Description,
                     on = _enabledIntegrations.Contains(i.Id)
                 }),
+                optimizations = OptimizationsForPage(),
                 devices,
                 models
             });
         }
+
+        private object OptimizationsForPage()
+            => new { on = _optimizationsOn, caption = LaunchReport.Preview(PageOptimizations) };
+
+        private void PushOptimizations() => PostToSetup("applyOptimizations", OptimizationsForPage());
 
         private static List<string> LocalAddresses()
         {
@@ -786,20 +800,14 @@ namespace DualLlmPortal
                 return;
             }
 
-            var plan = LaunchPlan.Build(_config, selection);
+            var plan = LaunchPlan.Build(_config, selection, PageOptimizations);
             var meta = GgufMetadata.TryRead(model.Path);
             var trainingContext = meta?.TrainingContext ?? 0;
+            var extras = new LaunchExtras(plan.Optimizations, _config.LlamaServer, meta, mmprojPath: null, draftPath: null);
 
             // The same device and endpoint ordering the launch will use, so the names line up with
             // what llama.cpp will call them. See LaunchPlan for why the order is load-bearing.
-            var byName = plan.Devices.ToDictionary(p => p.Name, p => new EstimatorDevice
-            {
-                Name = p.Name,
-                Label = p.Config.Label,
-                MarginMib = p.Config.EffectiveMarginMib,
-                IsRam = p.Config.IsRam
-            });
-            var devices = plan.Devices.Select(p => byName[p.Name]).ToList();
+            var devices = extras.DevicesOf(plan);
 
             PushCaption(plan.RpcEndpoints.Count > 0
                 ? "Measuring free memory on the selected devices…"
@@ -814,10 +822,7 @@ namespace DualLlmPortal
             // figure for a different arrangement than the one on screen.
             try
             {
-                foreach (var planned in plan.Devices.Where(d => !d.Config.IsLocal))
-                {
-                    await _workers.EnsureRunningAsync(planned.Config);
-                }
+                await StartWorkersForMeasuringAsync(plan);
             }
             catch (Exception ex)
             {
@@ -828,7 +833,7 @@ namespace DualLlmPortal
             }
             cancel.ThrowIfCancellationRequested();
 
-            await PopulateFreeVramAsync(plan, byName);
+            await PopulateFreeVramAsync(plan, devices);
             cancel.ThrowIfCancellationRequested();
 
             // A RAM device reports the machine's system memory, not VRAM, and it is not a card that can
@@ -837,8 +842,7 @@ namespace DualLlmPortal
             var vramDeviceCount = devices.Count(d => !d.IsRam);
 
             var estimate = await ContextEstimator.EstimateAsync(
-                FitParamsExecutable, model.Path, devices, plan.RpcEndpoints,
-                _config.LlamaServer, plan.CudaVisibleDevices, cancel);
+                FitParamsExecutable, model.Path, plan, devices, _config.LlamaServer, cancel);
             cancel.ThrowIfCancellationRequested();
 
             if (estimate.Error != null)
@@ -848,6 +852,19 @@ namespace DualLlmPortal
             }
 
             ApplyContextOptions(estimate, trainingContext, plan.UsesLocalRam, vramDeviceCount);
+        }
+
+        /// <summary>
+        /// Brings up every worker of a plan so its devices can be measured. The launch that follows finds
+        /// them running and reuses them.
+        /// </summary>
+        private async Task StartWorkersForMeasuringAsync(LaunchPlan plan)
+        {
+            await _workers.PrepareAsync(plan.Workers, replaceUnknown: false);
+            foreach (var worker in plan.Workers)
+            {
+                await _workers.EnsureRunningAsync(worker);
+            }
         }
 
         /// <summary>
@@ -933,12 +950,13 @@ namespace DualLlmPortal
         }
 
         /// <summary>
-        /// Fills in each GPU's free VRAM. nvidia-smi is the source on every machine, because it reports
+        /// Fills in each GPU's free VRAM; <paramref name="devices"/> are the plan's own. nvidia-smi is the source on every machine, because it reports
         /// what is actually free right now - with a desktop, a game or another model running, that is
         /// far from the card's nominal size.
         /// </summary>
-        private static async Task PopulateFreeVramAsync(LaunchPlan plan, Dictionary<string, EstimatorDevice> byName)
+        private static async Task PopulateFreeVramAsync(LaunchPlan plan, IReadOnlyList<EstimatorDevice> devices)
         {
+            var byName = devices.ToDictionary(d => d.Name);
             var reads = new List<Task>();
 
             var localGpus = plan.Devices.Where(d => d.Config.IsLocal && d.Config.IsGpu).ToList();
@@ -1007,7 +1025,9 @@ namespace DualLlmPortal
                 return;
             }
 
-            var plan = LaunchPlan.Build(_config, selection);
+            var plan = LaunchPlan.Build(_config, selection, PageOptimizations);
+            var extras = new LaunchExtras(plan.Optimizations, _config.LlamaServer,
+                                          GgufMetadata.TryRead(selectedModel.Path), mmprojPath: null, draftPath: null);
             var integrations = _config.Integrations.Where(i => _enabledIntegrations.Contains(i.Id)).ToList();
 
             SetupPanel.Visibility = Visibility.Collapsed;
@@ -1017,8 +1037,8 @@ namespace DualLlmPortal
             try
             {
                 // --jinja is needed for tool calling, which is what an MCP integration is for.
-                await BringUpAsync(plan, selectedModel.Path, contextSize, jinja: integrations.Count > 0,
-                                   status: text => LoadingStatus.Text = text);
+                (plan, _) = await BringUpAsync(plan, extras, selectedModel.Path, contextSize, jinja: integrations.Count > 0,
+                                               status: text => LoadingStatus.Text = text);
 
                 if (plan.AnyRemoteGpu)
                 {
@@ -1077,29 +1097,41 @@ namespace DualLlmPortal
         }
 
         /// <summary>
-        /// The launch pipeline shared by the setup page and the control API: remote workers, then the
-        /// local llama-server, then a wait for the model to load. It reports progress through
-        /// <paramref name="status"/> and throws a readable error if anything fails; the caller owns
-        /// cleanup.
+        /// The launch pipeline shared by the setup page and the control API: pick the devices, start the
+        /// remote workers they need, then the local llama-server, then wait for the model to load. It
+        /// reports progress through <paramref name="status"/> and throws a readable error if anything
+        /// fails; the caller owns cleanup. Returns the plan that ran, which may use fewer devices than
+        /// <paramref name="plan"/>.
         /// </summary>
-        private async Task BringUpAsync(LaunchPlan plan, string modelPath, int contextSize, bool jinja,
-                                        Action<string> status, CancellationToken cancel = default,
-                                        string? mmprojPath = null, string? draftPath = null)
+        private async Task<(LaunchPlan Plan, LaunchReport Report)> BringUpAsync(
+            LaunchPlan plan, LaunchExtras extras, string modelPath, int contextSize, bool jinja,
+            Action<string> status, CancellationToken cancel = default)
         {
             // Refuse to launch on top of a server we did not start.
             EnsurePortFree(ServerPort);
+
+            // Smallest first. Each step starts only the workers it needs, so a model that fits this PC's
+            // own GPUs never waits for - or depends on - another machine.
+            var full = plan;
+            foreach (var smaller in full.SmallerPlans())
+            {
+                await StartGpuWorkersAsync(smaller);
+                status($"Checking whether {string.Join(" + ", smaller.Selected.Select(d => d.Label))} can hold the model...");
+                var check = await CheckFitAsync(smaller, extras, modelPath, contextSize, expertsInRam: false, cancel);
+                if (check.Check.Fits)
+                {
+                    plan = smaller;
+                    status($"Not needed for this model: {string.Join(", ", full.Ticked.Except(smaller.Selected).Select(d => d.Label))}.");
+                    break;
+                }
+            }
 
             // Remote GPU workers first, then the baseline, then the RAM workers. Each EnsureRunning only
             // returns once its port answers, so reaching the baseline means every requested GPU worker
             // is genuinely up. Take it before any model is loaded: nvidia-smi sums every rpc-server on
             // the box, so a worker started later would otherwise have its bare CUDA context counted as
             // model weights.
-            foreach (var planned in plan.Devices.Where(d => !d.Config.IsLocal && d.Config.IsGpu))
-            {
-                status($"Starting {planned.Config.Label} worker on {HostName(planned.Config)} ({planned.Endpoint})...");
-                await _workers.EnsureRunningAsync(planned.Config);
-                cancel.ThrowIfCancellationRequested();
-            }
+            await StartGpuWorkersAsync(plan);
 
             if (plan.AnyRemoteGpu)
             {
@@ -1108,40 +1140,51 @@ namespace DualLlmPortal
                 status("Remote GPU workers are up. Starting local server...");
             }
 
-            foreach (var planned in plan.Devices.Where(d => !d.Config.IsLocal && d.Config.IsRam))
+            foreach (var worker in plan.Workers.Where(w => !w.ServesGpus))
             {
-                status($"Starting {planned.Config.Label} worker on {HostName(planned.Config)} ({planned.Endpoint})...");
-                await _workers.EnsureRunningAsync(planned.Config);
-                cancel.ThrowIfCancellationRequested();
+                await StartWorkerAsync(worker);
             }
+
+            var moeCacheMib = await ChooseMoeCacheAsync(plan, extras, modelPath, contextSize, status, cancel);
+
+            // If PreferLocalMoeCache is enabled and an MoE still required remote RPC devices, check whether
+            // local GPU(s) alone with a >= 4096 MiB dynamic MoE expert cache can serve it directly (no LAN).
+            if (moeCacheMib == null && plan.AnyRemote && full.AnyLocalGpu &&
+                plan.Optimizations.PreferLocalMoeCache && extras.Model is { IsMoe: true })
+            {
+                var localOnly = full.RestrictTo(full.Ticked.Where(d => d.IsLocal && d.IsGpu).Select(d => d.Id));
+                if (localOnly.Devices.Count > 0)
+                {
+                    status("Checking local GPU MoE expert cache...");
+                    var (check, ts) = await CheckFitAsync(localOnly, extras, modelPath, contextSize, expertsInRam: true, cancel);
+                    var candidate = ContextEstimator.SizeMoeCache(check, ts);
+                    if (candidate is >= 4096)
+                    {
+                        plan = localOnly;
+                        moeCacheMib = candidate;
+                        status($"Using local GPU MoE cache ({candidate} MiB); skipping remote devices.");
+                    }
+                }
+            }
+
+            // Re-resolve speculation & draft attachment for the final placement and MoE-cache choice.
+            var execExtras = extras.ForLaunch(plan, moeCacheMib);
 
             string? tensorSplit = null;
             if (plan.Devices.Count(d => !d.Config.IsRam) > 1)
             {
-                double mmprojMib = 0;
-                if (!string.IsNullOrWhiteSpace(mmprojPath) && File.Exists(mmprojPath))
-                {
-                    mmprojMib = new FileInfo(mmprojPath).Length / (1024.0 * 1024.0);
-                }
-                var firstGpuId = plan.Devices.FirstOrDefault(p => !p.Config.IsRam)?.Config.Id;
-                var byName = plan.Devices.ToDictionary(p => p.Name, p => new EstimatorDevice
-                {
-                    Name = p.Name,
-                    Label = p.Config.Label,
-                    MarginMib = p.Config.EffectiveMarginMib + (p.Config.Id == firstGpuId ? mmprojMib : 0),
-                    IsRam = p.Config.IsRam,
-                });
-                await PopulateFreeVramAsync(plan, byName);
+                var devices = execExtras.DevicesOf(plan);
+                await PopulateFreeVramAsync(plan, devices);
                 cancel.ThrowIfCancellationRequested();
-                tensorSplit = LaunchPlan.BuildTensorSplit(
-                    plan.Devices.Select(p => byName[p.Name])
-                        .Select(d => (d.IsRam, d.FreeMib >= 0 ? d.FreeMib - d.MarginMib : -1))
-                        .ToList());
+                tensorSplit = ContextEstimator.TensorSplitFor(devices);
             }
+
+            var report = LaunchReport.For(_config, plan, execExtras, moeCacheMib);
 
             status("Starting local llama-server...");
             cancel.ThrowIfCancellationRequested();
-            StartLocalServer(plan, modelPath, contextSize, jinja, mmprojPath, draftPath, tensorSplit);
+            _workers.MarkServingModel(plan.Workers);
+            StartLocalServer(plan, execExtras, report, modelPath, contextSize, jinja, tensorSplit, moeCacheMib);
 
             status("Waiting for the model to load...");
             // Any remote device means the weights cross the network, so the long budget applies.
@@ -1173,9 +1216,72 @@ namespace DualLlmPortal
                     status("Warning: no weights landed on the remote GPUs.");
                 }
             }
+
+            return (plan, report);
+
+            async Task StartGpuWorkersAsync(LaunchPlan target)
+            {
+                if (target.Workers.Count == 0) return;
+
+                // The whole selection's workers, not only the target's: clearing a host stops everything
+                // on it, so it must not happen again once some of them are up.
+                await _workers.PrepareAsync(full.Workers, replaceUnknown: true);
+                foreach (var worker in target.Workers.Where(w => w.ServesGpus))
+                {
+                    await StartWorkerAsync(worker);
+                }
+            }
+
+            async Task StartWorkerAsync(RpcWorker worker)
+            {
+                status($"Starting {worker.Label} worker on {worker.Host.DisplayName} ({worker.Endpoint})...");
+                await _workers.EnsureRunningAsync(worker);
+                cancel.ThrowIfCancellationRequested();
+            }
         }
 
-        private string HostName(DeviceConfig device) => _config.HostOf(device)?.DisplayName ?? "this PC";
+        /// <summary>
+        /// Measures one launch at its real context size. Also returns the tensor split it was measured
+        /// with. The plan's workers must be running.
+        /// </summary>
+        private async Task<(FitCheck Check, string? TensorSplit)> CheckFitAsync(
+            LaunchPlan plan, LaunchExtras extras, string modelPath, int contextSize, bool expertsInRam, CancellationToken cancel)
+        {
+            var devices = extras.DevicesOf(plan);
+            await PopulateFreeVramAsync(plan, devices);
+            cancel.ThrowIfCancellationRequested();
+            var check = await ContextEstimator.CheckAsync(
+                FitParamsExecutable, modelPath, contextSize, plan, devices, _config.LlamaServer, expertsInRam, cancel);
+            return (check, ContextEstimator.TensorSplitFor(devices));
+        }
+
+        /// <summary>
+        /// The expert cache for this launch in MiB, or null for none: the model is dense, it fits in VRAM
+        /// anyway, or there is too little VRAM left over for a cache to be worth it.
+        /// </summary>
+        private async Task<int?> ChooseMoeCacheAsync(LaunchPlan plan, LaunchExtras extras, string modelPath, int contextSize,
+                                                     Action<string> status, CancellationToken cancel)
+        {
+            if (!plan.WantsMoeCache(extras.Model)) return null;
+
+            // Never enable MoE cache if the model already fits completely in VRAM on the selected GPUs.
+            var optimizations = plan.Optimizations;
+            if (!optimizations.MoeCacheRequested)
+            {
+                var gpusOnly = plan.RestrictTo(plan.Selected.Where(d => d.IsGpu).Select(d => d.Id));
+                if (gpusOnly.Devices.Count > 0 &&
+                    (await CheckFitAsync(gpusOnly, extras, modelPath, contextSize, expertsInRam: false, cancel)).Check.Fits)
+                {
+                    return null;
+                }
+            }
+
+            if (optimizations.MoeCacheMib != null) return optimizations.MoeCacheMib;
+
+            status("Sizing the MoE expert cache...");
+            var (check, tensorSplit) = await CheckFitAsync(plan, extras, modelPath, contextSize, expertsInRam: true, cancel);
+            return ContextEstimator.SizeMoeCache(check, tensorSplit);
+        }
 
         private static string HostNames(LaunchPlan plan)
             => string.Join(" + ", plan.RemoteHosts.Select(h => h.DisplayName));
@@ -1204,9 +1310,15 @@ namespace DualLlmPortal
         /// </summary>
         private void ApplyClusterStatus(LaunchPlan plan)
         {
-            // The ticked devices, in the order llama.cpp was given them. Printed whatever happens, so
-            // the bar always says what the run was asked to use even when the check below cannot run.
+            // The devices in use, in the order llama.cpp was given them, then the ticked ones it did not
+            // need. Printed whatever happens, so the bar says what was asked for even when the check
+            // below cannot run.
             var deviceList = string.Join(" + ", plan.Selected.Select(d => d.Label));
+            var notNeeded = plan.Ticked.Except(plan.Selected).Select(d => d.Label).ToList();
+            if (notNeeded.Count > 0)
+            {
+                deviceList += $" (not needed: {string.Join(", ", notNeeded)})";
+            }
 
             if (!plan.AnyRemoteGpu)
             {
@@ -1289,8 +1401,8 @@ namespace DualLlmPortal
         // Local llama-server
         // =====================================================================================
 
-        private void StartLocalServer(LaunchPlan plan, string modelPath, int contextSize, bool jinja,
-                                      string? mmprojPath = null, string? draftPath = null, string? tensorSplit = null)
+        private void StartLocalServer(LaunchPlan plan, LaunchExtras extras, LaunchReport report, string modelPath,
+                                      int contextSize, bool jinja, string? tensorSplit, int? moeCacheMib)
         {
             var executable = LocalServerExecutable;
             if (!File.Exists(executable))
@@ -1311,8 +1423,9 @@ namespace DualLlmPortal
 
             Shell.ApplyCudaEnvironment(startInfo.EnvironmentVariables, _config.LlamaServer, plan.CudaVisibleDevices);
 
-            var modelArchitecture = GgufMetadata.TryRead(modelPath)?.Architecture;
-            var args = plan.BuildArguments(modelPath, contextSize, jinja, mmprojPath, draftPath, modelArchitecture, tensorSplit);
+            var args = plan.BuildArguments(modelPath, contextSize, jinja, extras.MmprojPath, extras.DraftPath,
+                                           extras.Model?.Architecture, tensorSplit, extras.SpecTypes, moeCacheMib,
+                                           isAssistantDraft: Speculation.IsAssistantDraft(extras.Draft));
             startInfo.Arguments = args;
 
             lock (_localServerLog)
@@ -1328,6 +1441,7 @@ namespace DualLlmPortal
                 {
                     File.WriteAllText(ServerLogPath,
                         $"# llama-server launch {DateTime.Now:yyyy-MM-dd HH:mm:ss}{Environment.NewLine}" +
+                        $"# {report.Summary}{Environment.NewLine}" +
                         $"# args: {args}{Environment.NewLine}");
                 }
             }
@@ -1752,6 +1866,10 @@ __UPSERTS__
                 devices = SnapshotApiDevices(),
                 expertLayers = SnapshotApiExpertLayers(),
                 running,
+                optimizationsEnabled = _apiLaunchOptimized ?? _config.LlamaServer.Optimizations.Enabled,
+                effectiveDevices = _apiRunningReport?.EffectiveDevices,
+                activeOptimizations = _apiRunningReport?.ActiveOptimizations ?? Array.Empty<string>(),
+                optimizationSummary = _apiRunningReport?.Summary ?? "",
                 serverReady = _apiReady && _apiPhase == "ready",
                 headless = _headless
             };
@@ -1865,7 +1983,7 @@ __UPSERTS__
         /// choice, and it does not touch _setupContextSize. Remote workers it starts are the ones the
         /// launch that follows reuses, so nothing extra is started just to answer this.
         /// </summary>
-        internal async Task<(int Status, string Json)> EstimateApiFitAsync(string modelPath, JsonElement? devices, string? mmproj = null)
+        internal async Task<(int Status, string Json)> EstimateApiFitAsync(ApiFitOptions options)
         {
             if (_apiLaunchBusy)
             {
@@ -1873,10 +1991,10 @@ __UPSERTS__
             }
 
             var model = _models.FirstOrDefault(m =>
-                string.Equals(m.Path, modelPath, StringComparison.OrdinalIgnoreCase));
+                string.Equals(m.Path, options.Path, StringComparison.OrdinalIgnoreCase));
             if (model == null)
             {
-                return (400, ApiErrorJson($"path is not one of the scanned models: {modelPath}"));
+                return (400, ApiErrorJson($"path is not one of the scanned models: {options.Path}"));
             }
 
             // Default to the ticked set, then replace it wholesale when the caller names one, so a fit
@@ -1887,15 +2005,10 @@ __UPSERTS__
                 ExpertLayers = new Dictionary<string, int>(_expertLayers),
             };
 
-            if (devices.HasValue)
+            if (options.Devices.HasValue)
             {
-                if (devices.Value.ValueKind != JsonValueKind.Object)
-                {
-                    return (400, ApiErrorJson("devices must be an object"));
-                }
-
                 selection.DeviceIds.Clear();
-                foreach (var property in devices.Value.EnumerateObject())
+                foreach (var property in options.Devices.Value.EnumerateObject())
                 {
                     if (_config.FindDevice(property.Name) == null)
                     {
@@ -1922,52 +2035,70 @@ __UPSERTS__
                 return (400, ApiErrorJson("no devices selected"));
             }
 
-            var plan = LaunchPlan.Build(_config, selection);
-            var trainingContext = GgufMetadata.TryRead(model.Path)?.TrainingContext ?? 0;
-
-            // Reserve VRAM for an attached vision projector (--mmproj), which llama-fit-params does not measure.
-            double mmprojMib = 0;
-            if (!string.IsNullOrWhiteSpace(mmproj))
+            var optimizations = OptimizationSettings.Resolve(
+                _config.LlamaServer, new OptimizationOverrides(Enabled: options.Optimizations));
+            var plan = LaunchPlan.Build(_config, selection, optimizations);
+            if (_workers.IsServingModel(plan.Workers))
             {
-                var resolvedMmproj = Path.IsPathRooted(mmproj)
-                    ? Path.GetFullPath(mmproj)
-                    : Path.GetFullPath(Path.Combine(ModelsDir, mmproj));
-                if (File.Exists(resolvedMmproj))
+                return (409, ApiErrorJson("the loaded model is using the remote workers; stop it before measuring them"));
+            }
+
+            // A projector or draft that does not exist takes no room. The launch reports the bad path.
+            var metadata = GgufMetadata.TryRead(model.Path);
+            var trainingContext = metadata?.TrainingContext ?? 0;
+            var extras = new LaunchExtras(optimizations, _config.LlamaServer, metadata,
+                                          ResolveModelFile(options.Mmproj), ResolveModelFile(options.Draft));
+
+            // With AutoPruneDevices on, measure local GPU(s) first before starting remote RPC workers:
+            // if a small model fits locally with at least 65,536 tokens (or its full training context when
+            // smaller), size the launch to the local GPU(s) so it never crosses the LAN for unused context.
+            ContextEstimate? estimate = null;
+            if (optimizations.AutoPruneDevices && plan.AnyLocalGpu && plan.AnyRemote && !plan.UsesLocalRam)
+            {
+                var localPlan = plan.RestrictTo(plan.Selected.Where(d => d.IsLocal && d.IsGpu).Select(d => d.Id));
+                var localDevices = extras.DevicesOf(localPlan);
+                await PopulateFreeVramAsync(localPlan, localDevices);
+                var localEst = await ContextEstimator.EstimateAsync(
+                    FitParamsExecutable, model.Path, localPlan, localDevices, _config.LlamaServer, CancellationToken.None);
+                var minLocalContext = trainingContext > 0 ? Math.Min(65536, (int)trainingContext) : 65536;
+                if (localEst.Error == null && localEst.MaxContext >= minLocalContext)
                 {
-                    mmprojMib = new FileInfo(resolvedMmproj).Length / (1024.0 * 1024.0);
+                    // Trim 5% off linear extrapolation above 65k so minor desktop VRAM jitter or nonlinear
+                    // compute-buffer growth never pushes the subsequent launch back onto remote RPC GPUs.
+                    var safeMax = localEst.MaxContext > 65536
+                        ? Math.Max(65536, (int)(localEst.MaxContext * 0.95))
+                        : localEst.MaxContext;
+                    plan = localPlan;
+                    estimate = new ContextEstimate
+                    {
+                        MaxContext = safeMax,
+                        LimitingDevice = localEst.LimitingDevice,
+                        KibPerToken = localEst.KibPerToken,
+                    };
                 }
             }
-            var firstGpuId = plan.Devices.FirstOrDefault(p => !p.Config.IsRam)?.Config.Id;
 
-            // Same names, margins and ordering the launch will use, so the numbers describe the run
-            // that follows rather than a different arrangement of the same cards.
-            var byName = plan.Devices.ToDictionary(p => p.Name, p => new EstimatorDevice
+            if (estimate == null)
             {
-                Name = p.Name,
-                Label = p.Config.Label,
-                MarginMib = p.Config.EffectiveMarginMib + (p.Config.Id == firstGpuId ? mmprojMib : 0),
-                IsRam = p.Config.IsRam,
-            });
-            var estimateDevices = plan.Devices.Select(p => byName[p.Name]).ToList();
+                // Same names, margins and ordering the launch will use, so the numbers describe the run
+                // that follows rather than a different arrangement of the same cards.
+                var estimateDevices = extras.DevicesOf(plan);
 
-            try
-            {
-                foreach (var planned in plan.Devices.Where(d => !d.Config.IsLocal))
+                try
                 {
-                    await _workers.EnsureRunningAsync(planned.Config);
+                    await StartWorkersForMeasuringAsync(plan);
                 }
-            }
-            catch (Exception ex)
-            {
-                return (503, ApiErrorJson(
-                    $"could not start a remote worker to measure its devices: {ex.Message.Split('.')[0]}"));
-            }
+                catch (Exception ex)
+                {
+                    return (503, ApiErrorJson(
+                        $"could not start a remote worker to measure its devices: {ex.Message.Split('.')[0]}"));
+                }
 
-            await PopulateFreeVramAsync(plan, byName);
+                await PopulateFreeVramAsync(plan, estimateDevices);
 
-            var estimate = await ContextEstimator.EstimateAsync(
-                FitParamsExecutable, model.Path, estimateDevices, plan.RpcEndpoints,
-                _config.LlamaServer, plan.CudaVisibleDevices, CancellationToken.None);
+                estimate = await ContextEstimator.EstimateAsync(
+                    FitParamsExecutable, model.Path, plan, estimateDevices, _config.LlamaServer, CancellationToken.None);
+            }
 
             if (estimate.Error != null)
             {
@@ -1985,7 +2116,7 @@ __UPSERTS__
                 ceiling = 1_048_576;
             }
 
-            var options = ContextEstimator.BuildOptions(ceiling, trainingContext);
+            var contexts = ContextEstimator.BuildOptions(ceiling, trainingContext);
 
             return (200, JsonSerializer.Serialize(new
             {
@@ -1995,14 +2126,21 @@ __UPSERTS__
                 trainingContext,
                 fitContext = estimate.MaxContext,
                 ceiling,
-                maxContext = options.Count > 0 ? options[^1] : 0,
-                options,
+                maxContext = contexts.Count > 0 ? contexts[^1] : 0,
+                options = contexts,
                 limitingDevice = estimate.LimitingDevice,
                 kibPerToken = estimate.KibPerToken,
                 useLocalRam = plan.UsesLocalRam,
                 deviceIds = plan.Devices.Select(d => d.Config.Id).ToArray(),
+                optimizations = optimizations.Enabled,
             }));
         }
+
+        /// <summary>Resolves an API file path: absolute ones are kept, relative ones hang off modelsDir. Null stays null.</summary>
+        private string? ResolveModelFile(string? path)
+            => string.IsNullOrWhiteSpace(path) ? null
+                : Path.IsPathRooted(path) ? Path.GetFullPath(path)
+                : Path.GetFullPath(Path.Combine(ModelsDir, path));
 
         private static string ApiErrorJson(string message)
             => JsonSerializer.Serialize(new { ok = false, error = message });
@@ -2068,11 +2206,9 @@ __UPSERTS__
             // Optional vision projector: llama.cpp needs --mmproj to accept image input. Relative
             // paths resolve against modelsDir, like the model paths this API already takes.
             string? mmprojPath = null;
-            if (!string.IsNullOrWhiteSpace(options.Mmproj))
+            if (ResolveModelFile(options.Mmproj) is { } resolvedMmproj)
             {
-                var resolved = Path.IsPathRooted(options.Mmproj)
-                    ? Path.GetFullPath(options.Mmproj)
-                    : Path.GetFullPath(Path.Combine(ModelsDir, options.Mmproj));
+                var resolved = resolvedMmproj;
                 var modelsRoot = Path.GetFullPath(ModelsDir)
                     .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
                 if (!resolved.StartsWith(modelsRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
@@ -2090,30 +2226,33 @@ __UPSERTS__
                 mmprojPath = resolved;
             }
 
-            // Optional MTP draft/assistant model for speculative decoding. Validated by architecture
-            // rather than filename because assistant models carry no naming convention.
+            var optimizations = OptimizationSettings.Resolve(_config.LlamaServer, options.Overrides);
+            var metadata = GgufMetadata.TryRead(model.Path);
+
+            // Optional draft model for speculative decoding. Validated by its header rather than its
+            // filename because draft models carry no naming convention.
             string? draftPath = null;
-            if (!string.IsNullOrWhiteSpace(options.Draft))
+            if (ResolveModelFile(options.Draft) is { } resolvedDraft)
             {
-                var resolved = Path.IsPathRooted(options.Draft)
-                    ? Path.GetFullPath(options.Draft)
-                    : Path.GetFullPath(Path.Combine(ModelsDir, options.Draft));
                 var modelsRoot = Path.GetFullPath(ModelsDir)
                     .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                if (!resolved.StartsWith(modelsRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                if (!resolvedDraft.StartsWith(modelsRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
                 {
                     return (400, $"draft must live under {modelsRoot}");
                 }
-                if (!File.Exists(resolved))
+                if (!File.Exists(resolvedDraft))
                 {
-                    return (400, $"draft file not found: {resolved}");
+                    return (400, $"draft file not found: {resolvedDraft}");
                 }
-                var draftArchitecture = GgufMetadata.TryRead(resolved)?.Architecture ?? "";
-                if (!resolved.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) || !IsDraftModel(draftArchitecture))
+                if (string.Equals(resolvedDraft, Path.GetFullPath(model.Path), StringComparison.OrdinalIgnoreCase))
                 {
-                    return (400, "draft must name a speculative-decoding draft/assistant GGUF (e.g. architecture *-assistant)");
+                    return (400, "draft must be a different file from the model");
                 }
-                draftPath = resolved;
+                if (Speculation.CheckDraft(metadata, GgufMetadata.TryRead(resolvedDraft), optimizations.Enabled) is { } draftProblem)
+                {
+                    return (400, draftProblem);
+                }
+                draftPath = resolvedDraft;
             }
 
             // Same device / expert-offload checks as LaunchSelectedAsync, without the dialogs.
@@ -2123,6 +2262,13 @@ __UPSERTS__
             {
                 return (400, problem);
             }
+
+            var plan = LaunchPlan.Build(_config, launchSelection, optimizations);
+            if (options.CheckOptimizations(plan, metadata, draftPath != null) is { } optimizationProblem)
+            {
+                return (400, optimizationProblem);
+            }
+            var extras = new LaunchExtras(optimizations, _config.LlamaServer, metadata, mmprojPath, draftPath);
 
             // The API-requested context becomes the portal's current context, so a later launch
             // that omits contextSize agrees with the one that is actually loaded.
@@ -2143,12 +2289,14 @@ __UPSERTS__
             _apiRunningExpertLayers = null;
             _apiRunningMmprojPath = null;
             _apiRunningDraftPath = null;
+            _apiRunningReport = null;
+            _apiLaunchOptimized = optimizations.Enabled;
 
             // /control/devices answers 409 while a launch is busy, so nothing can change the selection
             // mid-startup; the snapshot is passed down as well to keep the launch independent of any
             // later field write.
             var launchToken = _apiLaunchCts.Token;
-            _ = RunApiLaunchAsync(model, contextSize, launchSelection, mmprojPath, draftPath, launchId, stateEpoch, launchToken);
+            _ = RunApiLaunchAsync(model, contextSize, launchSelection, plan, extras, launchId, stateEpoch, launchToken);
             return (202, null);
         }
 
@@ -2158,7 +2306,7 @@ __UPSERTS__
         /// with --jinja always on (OpenAI tool calling needs it).
         /// </summary>
         private async Task RunApiLaunchAsync(LlmModel model, int contextSize, LaunchSelection selection,
-                                             string? mmprojPath, string? draftPath, int launchId, int stateEpoch,
+                                             LaunchPlan plan, LaunchExtras extras, int launchId, int stateEpoch,
                                              CancellationToken cancel)
         {
             // Pin the selection this launch was accepted with, so --rpc/--device always match the
@@ -2167,8 +2315,6 @@ __UPSERTS__
             foreach (var id in selection.DeviceIds) _selectedDevices.Add(id);
             _expertLayers.Clear();
             foreach (var (id, n) in selection.ExpertLayers) _expertLayers[id] = n;
-
-            var plan = LaunchPlan.Build(_config, selection);
 
             try
             {
@@ -2182,9 +2328,8 @@ __UPSERTS__
                 cancel.ThrowIfCancellationRequested();
                 await Task.Delay(300, cancel);
 
-                await BringUpAsync(plan, model.Path, contextSize, jinja: true,
-                                   status: text => _apiMessage = text, cancel: cancel,
-                                   mmprojPath: mmprojPath, draftPath: draftPath);
+                var (_, report) = await BringUpAsync(plan, extras, model.Path, contextSize, jinja: true,
+                                                     status: text => _apiMessage = text, cancel: cancel);
 
                 // A /control/stop may have superseded this launch while the model was loading.
                 // In that case leave the idle state the stop installed alone.
@@ -2196,8 +2341,9 @@ __UPSERTS__
                 _apiRunningModelPath = model.Path;
                 _apiRunningModelName = model.Name;
                 _apiRunningContextSize = contextSize;
-                _apiRunningMmprojPath = mmprojPath;
-                _apiRunningDraftPath = draftPath;
+                _apiRunningMmprojPath = extras.MmprojPath;
+                _apiRunningDraftPath = extras.DraftPath;
+                _apiRunningReport = report;
                 _apiRunningDevices = _config.Devices.ToDictionary(d => d.Id, d => selection.DeviceIds.Contains(d.Id));
                 _apiRunningExpertLayers = _config.Devices.Where(d => d.IsRam).ToDictionary(d => d.Id, d => selection.LayersFor(d.Id));
                 _apiReady = true;
@@ -2240,6 +2386,8 @@ __UPSERTS__
                     _apiRunningExpertLayers = null;
                     _apiRunningMmprojPath = null;
                     _apiRunningDraftPath = null;
+                    _apiRunningReport = null;
+                    _apiLaunchOptimized = null;
                 }
             }
             finally
@@ -2284,6 +2432,8 @@ __UPSERTS__
             _apiRunningExpertLayers = null;
             _apiRunningMmprojPath = null;
             _apiRunningDraftPath = null;
+            _apiRunningReport = null;
+            _apiLaunchOptimized = null;
         }
     }
 

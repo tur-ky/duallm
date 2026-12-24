@@ -200,6 +200,7 @@ public sealed class PortalConfig
         if (string.IsNullOrWhiteSpace(LlamaServer.BindAddress)) errors.Add("llamaServer.bindAddress must not be empty.");
         CheckPort(errors, "llamaServer.port", LlamaServer.Port);
         CheckPort(errors, "controlApi.port", ControlApi.Port);
+        errors.AddRange(LlamaServer.Optimizations.Validate("llamaServer.optimizations"));
 
         var hostIds = new HashSet<string>();
         foreach (var host in Hosts)
@@ -297,8 +298,21 @@ public sealed class LlamaServerConfig
     /// </summary>
     public string BindAddress { get; set; } = "127.0.0.1";
 
-    /// <summary>Applied to both the K and V cache. q8_0 roughly halves them versus f16.</summary>
-    public string KvCacheType { get; set; } = "q8_0";
+    public const string DefaultKvCacheType = "q8_0";
+
+    /// <summary>
+    /// Applied to both the K and V cache. q8_0 roughly halves them versus f16. A value other than the
+    /// default also applies to optimized launches, unless optimizations.kvCacheTypeK/V name their own.
+    /// </summary>
+    public string KvCacheType { get; set; } = DefaultKvCacheType;
+
+    /// <summary>GPU optimizations, on by default. "enabled": false builds the plain command line instead.</summary>
+    public OptimizationsConfig Optimizations
+    {
+        get => _optimizations;
+        set => _optimizations = value ?? new();   // "optimizations": null in the file means the defaults
+    }
+    private OptimizationsConfig _optimizations = new();
 
     /// <summary>
     /// CUDA toolkit folder to expose to llama-server (CUDA_PATH and PATH). Leave null to inherit
@@ -311,6 +325,24 @@ public sealed class LlamaServerConfig
 
     /// <summary>Extra command-line text appended only when the model's GGUF architecture matches.</summary>
     public Dictionary<string, string> ArchExtraArgs { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>The user's own arguments for a model of this architecture: ExtraArgs, then the matching ArchExtraArgs.</summary>
+    public string ExtraArgumentsFor(string? architecture)
+    {
+        var parts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(ExtraArgs)) parts.Add(ExtraArgs.Trim());
+
+        if (!string.IsNullOrWhiteSpace(architecture))
+        {
+            // Deserialising replaces the dictionary, and with it the case-insensitive comparer above.
+            var forArchitecture = ArchExtraArgs
+                .FirstOrDefault(kv => string.Equals(kv.Key, architecture, StringComparison.OrdinalIgnoreCase))
+                .Value;
+            if (!string.IsNullOrWhiteSpace(forArchitecture)) parts.Add(forArchitecture.Trim());
+        }
+
+        return string.Join(" ", parts);
+    }
 }
 
 public sealed class ControlApiConfig

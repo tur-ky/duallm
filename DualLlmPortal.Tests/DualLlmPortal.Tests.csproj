@@ -16,6 +16,13 @@
     <Compile Include="..\DualLlmPortal\PortalConfig.cs" Link="Linked\PortalConfig.cs" />
     <Compile Include="..\DualLlmPortal\LaunchPlan.cs" Link="Linked\LaunchPlan.cs" />
     <Compile Include="..\DualLlmPortal\RemoteWorkers.cs" Link="Linked\RemoteWorkers.cs" />
+    <Compile Include="..\DualLlmPortal\Optimizations.cs" Link="Linked\Optimizations.cs" />
+    <Compile Include="..\DualLlmPortal\Speculation.cs" Link="Linked\Speculation.cs" />
+    <Compile Include="..\DualLlmPortal\LaunchExtras.cs" Link="Linked\LaunchExtras.cs" />
+    <Compile Include="..\DualLlmPortal\LaunchReport.cs" Link="Linked\LaunchReport.cs" />
+    <Compile Include="..\DualLlmPortal\GgufMetadata.cs" Link="Linked\GgufMetadata.cs" />
+    <Compile Include="..\DualLlmPortal\ContextEstimator.cs" Link="Linked\ContextEstimator.cs" />
+    <Compile Include="..\DualLlmPortal\ControlApiRequests.cs" Link="Linked\ControlApiRequests.cs" />
     <Compile Include="..\DualLlmPortal\Shell.cs" Link="Linked\Shell.cs" />
   </ItemGroup>
 
