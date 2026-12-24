@@ -157,7 +157,8 @@ namespace DualLlmPortal
             LaunchPlan plan,
             IReadOnlyList<EstimatorDevice> devices,
             LlamaServerConfig llama,
-            CancellationToken cancel)
+            CancellationToken cancel,
+            bool expertsInRam = false)
         {
             if (!File.Exists(fitParamsExe))
             {
@@ -172,9 +173,9 @@ namespace DualLlmPortal
 
             var tensorSplit = TensorSplitFor(devices);
             var low = await RunProbeAsync(
-                fitParamsExe, plan.BuildProbeArguments(modelPath, ProbeLow, tensorSplit), llama, plan.CudaVisibleDevices, cancel);
+                fitParamsExe, plan.BuildProbeArguments(modelPath, ProbeLow, tensorSplit, expertsInRam), llama, plan.CudaVisibleDevices, cancel);
             var high = low == null ? null : await RunProbeAsync(
-                fitParamsExe, plan.BuildProbeArguments(modelPath, ProbeHigh, tensorSplit), llama, plan.CudaVisibleDevices, cancel);
+                fitParamsExe, plan.BuildProbeArguments(modelPath, ProbeHigh, tensorSplit, expertsInRam), llama, plan.CudaVisibleDevices, cancel);
             if (low == null || high == null)
             {
                 return new ContextEstimate { Error = "llama-fit-params did not report any device memory" };
@@ -279,6 +280,18 @@ namespace DualLlmPortal
                     ? double.NegativeInfinity
                     : d.UsableMib - d.ReservedMibPerToken * contextSize - usedMib.GetValueOrDefault(d.Name));
             return new FitCheck(spare.Count > 0 && spare.Values.All(mib => mib >= 0), spare);
+        }
+
+        /// <summary>
+        /// Keeps room for an expert cache of <paramref name="cacheMib"/> on the devices, divided the way
+        /// llama.cpp divides it: by -ts, which follows each card's usable memory.
+        /// </summary>
+        public static void ReserveMoeCache(IReadOnlyList<EstimatorDevice> devices, double cacheMib)
+        {
+            var usable = devices.Select(d => Math.Max(0, d.UsableMib)).ToList();
+            var total = usable.Sum();
+            if (total <= 0) return;
+            for (var i = 0; i < devices.Count; i++) devices[i].ReservedMib += cacheMib * usable[i] / total;
         }
 
         /// <summary>

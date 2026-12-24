@@ -53,6 +53,12 @@ public static class OptimizationDefaults
     public const int MoeCacheMinimumMib = 1024;
 
     /// <summary>
+    /// Smallest expert cache for which PreferLocalMoeCache leaves remote GPUs out. Below it too many experts
+    /// are fetched from RAM for this PC alone to beat a split across machines.
+    /// </summary>
+    public const int PreferredLocalMoeCacheMib = 4096;
+
+    /// <summary>
     /// Estimate of the compute buffers of a draft context, in MiB, kept free on the card it runs on.
     /// llama-fit-params cannot measure a draft, so its weights and cache are added up from file headers.
     /// </summary>

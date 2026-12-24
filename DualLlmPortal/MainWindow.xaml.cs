@@ -1113,6 +1113,7 @@ namespace DualLlmPortal
             // Smallest first. Each step starts only the workers it needs, so a model that fits this PC's
             // own GPUs never waits for - or depends on - another machine.
             var full = plan;
+            int? moeCacheMib = null;
             foreach (var smaller in full.SmallerPlans())
             {
                 await StartGpuWorkersAsync(smaller);
@@ -1123,6 +1124,19 @@ namespace DualLlmPortal
                     plan = smaller;
                     status($"Not needed for this model: {string.Join(", ", full.Ticked.Except(smaller.Selected).Select(d => d.Label))}.");
                     break;
+                }
+
+                // Decided before any remote worker starts, so this route works with the other machine off.
+                if (smaller.Optimizations.PreferLocalMoeCache && !smaller.AnyRemote && smaller.WantsMoeCache(extras.Model))
+                {
+                    var (spare, split) = await CheckFitAsync(smaller, extras, modelPath, contextSize, expertsInRam: true, cancel);
+                    if (ContextEstimator.SizeMoeCache(spare, split) is int cache and >= OptimizationDefaults.PreferredLocalMoeCacheMib)
+                    {
+                        plan = smaller;
+                        moeCacheMib = cache;
+                        status($"Running on this PC alone with a {cache} MiB expert cache.");
+                        break;
+                    }
                 }
             }
 
@@ -1145,27 +1159,7 @@ namespace DualLlmPortal
                 await StartWorkerAsync(worker);
             }
 
-            var moeCacheMib = await ChooseMoeCacheAsync(plan, extras, modelPath, contextSize, status, cancel);
-
-            // If PreferLocalMoeCache is enabled and an MoE still required remote RPC devices, check whether
-            // local GPU(s) alone with a >= 4096 MiB dynamic MoE expert cache can serve it directly (no LAN).
-            if (moeCacheMib == null && plan.AnyRemote && full.AnyLocalGpu &&
-                plan.Optimizations.PreferLocalMoeCache && extras.Model is { IsMoe: true })
-            {
-                var localOnly = full.RestrictTo(full.Ticked.Where(d => d.IsLocal && d.IsGpu).Select(d => d.Id));
-                if (localOnly.Devices.Count > 0)
-                {
-                    status("Checking local GPU MoE expert cache...");
-                    var (check, ts) = await CheckFitAsync(localOnly, extras, modelPath, contextSize, expertsInRam: true, cancel);
-                    var candidate = ContextEstimator.SizeMoeCache(check, ts);
-                    if (candidate is >= 4096)
-                    {
-                        plan = localOnly;
-                        moeCacheMib = candidate;
-                        status($"Using local GPU MoE cache ({candidate} MiB); skipping remote devices.");
-                    }
-                }
-            }
+            moeCacheMib ??= await ChooseMoeCacheAsync(plan, extras, modelPath, contextSize, status, cancel);
 
             // Re-resolve speculation & draft attachment for the final placement and MoE-cache choice.
             var execExtras = extras.ForLaunch(plan, moeCacheMib);
@@ -2075,6 +2069,21 @@ __UPSERTS__
                         LimitingDevice = localEst.LimitingDevice,
                         KibPerToken = localEst.KibPerToken,
                     };
+                }
+                else if (optimizations.PreferLocalMoeCache && localPlan.WantsMoeCache(metadata))
+                {
+                    // The launch will run this on the local GPUs with an expert cache, so size the context for
+                    // that. The extra 512 MiB keeps the launch above its own minimum if the desktop takes some
+                    // VRAM in between.
+                    ContextEstimator.ReserveMoeCache(localDevices, OptimizationDefaults.PreferredLocalMoeCacheMib + 512);
+                    var cachedEst = await ContextEstimator.EstimateAsync(
+                        FitParamsExecutable, model.Path, localPlan, localDevices, _config.LlamaServer,
+                        CancellationToken.None, expertsInRam: true);
+                    if (cachedEst.Error == null && cachedEst.MaxContext >= minLocalContext)
+                    {
+                        plan = localPlan;
+                        estimate = cachedEst;
+                    }
                 }
             }
 

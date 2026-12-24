@@ -87,6 +87,22 @@ public class ContextEstimatorTests
     }
 
     [Fact]
+    public void Room_kept_for_an_expert_cache_is_divided_like_the_tensor_split()
+    {
+        var one = new[] { Gpu("CUDA0", 10500) };
+        ContextEstimator.ReserveMoeCache(one, 4000);
+        Assert.Equal(6000, ContextEstimator.Solve(one, Low, High).MaxContext);
+
+        var two = new[] { Gpu("CUDA0", 6500), Gpu("CUDA1", 2500) };   // 6000 and 2000 usable
+        ContextEstimator.ReserveMoeCache(two, 4000);
+        Assert.Equal(new[] { 3000.0, 1000.0 }, two.Select(d => d.ReservedMib));
+
+        var unread = new[] { Gpu("CUDA0", -1) };
+        ContextEstimator.ReserveMoeCache(unread, 4000);
+        Assert.Equal(0, unread[0].ReservedMib);
+    }
+
+    [Fact]
     public void The_tensor_split_respects_margins_and_reservations()
         => Assert.Equal("6988,7500", ContextEstimator.TensorSplitFor(new[] { Gpu("CUDA0", 9000, reserved: 1000), Gpu("RPC0", 8000) }));
 }
