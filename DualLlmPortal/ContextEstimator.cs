@@ -40,6 +40,18 @@ namespace DualLlmPortal
         /// than a remote one that only ever runs a worker.
         /// </summary>
         public double MarginMib { get; init; } = 512;
+
+        /// <summary>
+        /// Estimate of what the launch puts on this device beside the main model, in MiB: a vision
+        /// projector, a draft model. llama-fit-params measures the main model alone.
+        /// </summary>
+        public double ReservedMib { get; set; }
+
+        /// <summary>The part of that which grows with the context: a draft's own KV cache, in MiB per token.</summary>
+        public double ReservedMibPerToken { get; set; }
+
+        /// <summary>What the main model may use at best, or -1 when the free memory is unknown.</summary>
+        public double UsableMib => FreeMib >= 0 ? FreeMib - MarginMib - ReservedMib : -1;
     }
 
     public sealed class ContextEstimate
@@ -54,6 +66,17 @@ namespace DualLlmPortal
         public double KibPerToken { get; init; }
 
         public string? Error { get; init; }
+    }
+
+    /// <summary>Whether a launch fits at one context size, and what it would leave free.</summary>
+    /// <param name="Fits">False as well when it could not be measured.</param>
+    /// <param name="SpareMib">
+    /// Memory left per GPU after the model, reservations and margins, by llama.cpp device name. Negative
+    /// where it does not fit; empty when nothing could be measured.
+    /// </param>
+    public sealed record FitCheck(bool Fits, IReadOnlyDictionary<string, double> SpareMib)
+    {
+        public static readonly FitCheck Unknown = new(false, new Dictionary<string, double>());
     }
 
     /// <summary>
@@ -77,6 +100,10 @@ namespace DualLlmPortal
         // not distort the slope, and both cheap -- neither allocates anything, they only estimate.
         private const int ProbeLow = 4096;
         private const int ProbeHigh = 65536;
+
+        // A probe only reads headers and asks each device a few questions. One that takes this long is
+        // stuck: a worker answers one client at a time, and leaves the next one waiting without a word.
+        private static readonly TimeSpan ProbeTimeout = TimeSpan.FromMinutes(2);
 
         // Contexts offered when they fit. Values people actually use, rather than a smooth sweep.
         private static readonly int[] Ladder =
@@ -116,17 +143,20 @@ namespace DualLlmPortal
             return options;
         }
 
+        /// <summary>The -ts value for a launch on these devices; null when llama.cpp should decide.</summary>
+        public static string? TensorSplitFor(IReadOnlyList<EstimatorDevice> devices)
+            => LaunchPlan.BuildTensorSplit(devices.Select(d => (d.IsRam, d.UsableMib)).ToList());
+
         /// <summary>
         /// Runs the two probes and solves for the largest context that fits every device.
-        /// <paramref name="devices"/> must carry FreeMib already measured.
+        /// <paramref name="devices"/> are the plan's devices in order, with FreeMib already measured.
         /// </summary>
         public static async Task<ContextEstimate> EstimateAsync(
             string fitParamsExe,
             string modelPath,
+            LaunchPlan plan,
             IReadOnlyList<EstimatorDevice> devices,
-            IReadOnlyList<string> rpcEndpoints,
             LlamaServerConfig llama,
-            string cudaVisibleDevices,
             CancellationToken cancel)
         {
             if (!File.Exists(fitParamsExe))
@@ -140,23 +170,26 @@ namespace DualLlmPortal
                 return new ContextEstimate { MaxContext = int.MaxValue };
             }
 
-            var tensorSplit = LaunchPlan.BuildTensorSplit(
-                devices.Select(d => (d.IsRam, d.FreeMib >= 0 ? d.FreeMib - d.MarginMib : -1)).ToList());
-
-            var low = await RunProbeAsync(fitParamsExe, modelPath, devices, rpcEndpoints, llama,
-                                          cudaVisibleDevices, ProbeLow, tensorSplit, cancel);
-            if (low == null)
+            var tensorSplit = TensorSplitFor(devices);
+            var low = await RunProbeAsync(
+                fitParamsExe, plan.BuildProbeArguments(modelPath, ProbeLow, tensorSplit), llama, plan.CudaVisibleDevices, cancel);
+            var high = low == null ? null : await RunProbeAsync(
+                fitParamsExe, plan.BuildProbeArguments(modelPath, ProbeHigh, tensorSplit), llama, plan.CudaVisibleDevices, cancel);
+            if (low == null || high == null)
             {
                 return new ContextEstimate { Error = "llama-fit-params did not report any device memory" };
             }
 
-            var high = await RunProbeAsync(fitParamsExe, modelPath, devices, rpcEndpoints, llama,
-                                           cudaVisibleDevices, ProbeHigh, tensorSplit, cancel);
-            if (high == null)
-            {
-                return new ContextEstimate { Error = "llama-fit-params did not report any device memory" };
-            }
+            return Solve(devices, low, high);
+        }
 
+        /// <summary>
+        /// The largest context every device can hold, from the memory each needs at the two probe sizes.
+        /// </summary>
+        public static ContextEstimate Solve(IReadOnlyList<EstimatorDevice> devices,
+                                            IReadOnlyDictionary<string, double> low,
+                                            IReadOnlyDictionary<string, double> high)
+        {
             double maxContext = double.MaxValue;
             var limiting = "";
             double totalSlope = 0;
@@ -173,7 +206,8 @@ namespace DualLlmPortal
 
                 // MiB per token, from the two probes. Folding compute in with the context buffer is
                 // deliberate: both grow with -c.
-                var slope = (atHigh - atLow) / (double)(ProbeHigh - ProbeLow);
+                var modelSlope = (atHigh - atLow) / (ProbeHigh - ProbeLow);
+                var slope = modelSlope + device.ReservedMibPerToken;
                 totalSlope += Math.Max(0, slope);
 
                 if (device.FreeMib < 0)
@@ -181,8 +215,8 @@ namespace DualLlmPortal
                     continue;   // could not read this card; do not invent a limit for it
                 }
 
-                var budget = device.FreeMib - device.MarginMib;
-                var fixedPart = atLow - slope * ProbeLow;
+                var budget = device.UsableMib;
+                var fixedPart = atLow - modelSlope * ProbeLow;
                 var limit = slope <= 0
                     ? (budget >= fixedPart ? double.MaxValue : 0)
                     : (budget - fixedPart) / slope;
@@ -208,41 +242,79 @@ namespace DualLlmPortal
         }
 
         /// <summary>
+        /// Checks one context size with a single probe. <paramref name="expertsInRam"/> measures the launch
+        /// with a mixture-of-experts model's experts moved to this PC's RAM.
+        /// </summary>
+        public static async Task<FitCheck> CheckAsync(
+            string fitParamsExe,
+            string modelPath,
+            int contextSize,
+            LaunchPlan plan,
+            IReadOnlyList<EstimatorDevice> devices,
+            LlamaServerConfig llama,
+            bool expertsInRam,
+            CancellationToken cancel)
+        {
+            if (devices.Count == 0 || !File.Exists(fitParamsExe))
+            {
+                return FitCheck.Unknown;
+            }
+
+            var arguments = plan.BuildProbeArguments(modelPath, contextSize, TensorSplitFor(devices), expertsInRam);
+            var used = await RunProbeAsync(fitParamsExe, arguments, llama, plan.CudaVisibleDevices, cancel);
+            return used == null ? FitCheck.Unknown : Compare(devices, used, contextSize);
+        }
+
+        /// <summary>
+        /// Sets the memory a launch needs against what each GPU can spare. A card whose free memory could
+        /// not be read counts as full: this decides whether devices may be left out, and leaving one out
+        /// on a guess could turn a launch that worked into one that runs out of memory.
+        /// </summary>
+        public static FitCheck Compare(IReadOnlyList<EstimatorDevice> devices,
+                                       IReadOnlyDictionary<string, double> usedMib, int contextSize)
+        {
+            var spare = devices.Where(d => !d.IsRam).ToDictionary(
+                d => d.Name,
+                d => d.FreeMib < 0
+                    ? double.NegativeInfinity
+                    : d.UsableMib - d.ReservedMibPerToken * contextSize - usedMib.GetValueOrDefault(d.Name));
+            return new FitCheck(spare.Count > 0 && spare.Values.All(mib => mib >= 0), spare);
+        }
+
+        /// <summary>
+        /// The expert cache that fits in <paramref name="spare"/>, in MiB, or null when it would be too
+        /// small to help. llama.cpp divides the cache between the cards by -ts, so with several the first
+        /// one to run out of room for its share sets the total.
+        /// </summary>
+        public static int? SizeMoeCache(FitCheck spare, string? tensorSplit)
+        {
+            if (!spare.Fits) return null;
+
+            var shares = tensorSplit?.Split(',').Select(s => double.Parse(s, CultureInfo.InvariantCulture)).ToList()
+                         ?? new List<double> { 1 };
+            if (shares.Count != spare.SpareMib.Count) return null;
+
+            var total = shares.Sum();
+            var room = spare.SpareMib.Values.Zip(shares, (mib, share) => mib * total / share).Min();
+            var rounded = (int)(Math.Min(room, int.MaxValue) / 64) * 64;
+            return rounded >= OptimizationDefaults.MoeCacheMinimumMib ? rounded : null;
+        }
+
+        /// <summary>
         /// One -fitp run. Returns MiB per device summed over (model, context, compute), or null if
         /// the tool produced nothing usable.
         /// </summary>
         private static async Task<Dictionary<string, double>?> RunProbeAsync(
             string fitParamsExe,
-            string modelPath,
-            IReadOnlyList<EstimatorDevice> devices,
-            IReadOnlyList<string> rpcEndpoints,
+            string arguments,
             LlamaServerConfig llama,
             string cudaVisibleDevices,
-            int contextSize,
-            string? tensorSplit,
             CancellationToken cancel)
         {
-            // Mirrors the launch command line so the estimate describes the run that will follow:
-            // same KV quantisation, same flash attention, same device set, same ordering. -ngl 999 is
-            // used regardless of the RAM-overflow box, because the question being answered here is
-            // what fits in VRAM.
-            var args = new StringBuilder();
-            args.Append($"-m \"{modelPath}\" -c {contextSize} -ngl 999 -fa on ");
-            args.Append($"-ctk {llama.KvCacheType} -ctv {llama.KvCacheType} -fitp on");
-            if (rpcEndpoints.Count > 0)
-            {
-                args.Append($" --rpc {string.Join(",", rpcEndpoints)}");
-            }
-            args.Append($" --device {string.Join(",", devices.Select(d => d.Name))}");
-            if (!string.IsNullOrWhiteSpace(tensorSplit))
-            {
-                args.Append($" -ts {tensorSplit.Trim()}");
-            }
-
             var startInfo = new ProcessStartInfo
             {
                 FileName = fitParamsExe,
-                Arguments = args.ToString(),
+                Arguments = arguments,
                 WorkingDirectory = Path.GetDirectoryName(fitParamsExe) ?? "",
                 CreateNoWindow = true,
                 UseShellExecute = false,
@@ -264,17 +336,20 @@ namespace DualLlmPortal
             };
             process.ErrorDataReceived += (_, __) => { };
 
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+            deadline.CancelAfter(ProbeTimeout);
             try
             {
                 process.Start();
                 process.BeginOutputReadLine();
                 process.BeginErrorReadLine();
-                await process.WaitForExitAsync(cancel);
+                await process.WaitForExitAsync(deadline.Token);
             }
             catch (OperationCanceledException)
             {
                 try { process.Kill(true); } catch { }
-                throw;
+                cancel.ThrowIfCancellationRequested();
+                return null;
             }
             catch
             {

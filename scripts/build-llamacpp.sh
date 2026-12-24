@@ -32,6 +32,7 @@ fi
 echo "Building llama.cpp at $(git -C "$LLAMA_DIR" rev-parse --short HEAD)"
 
 cmake -S "$LLAMA_DIR" -B "$LLAMA_DIR/build" -DGGML_CUDA=ON -DGGML_RPC=ON \
+      -DGGML_CUDA_FA_QUANTS=all \
       -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCH"
 cmake --build "$LLAMA_DIR/build" --config Release --target ggml-rpc-server --parallel
 

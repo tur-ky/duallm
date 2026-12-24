@@ -34,6 +34,14 @@ internal static class Fixtures
         return config;
     }
 
+    /// <summary>The same setup with every GPU optimization off.</summary>
+    public static PortalConfig RawTwoMachines()
+    {
+        var config = TwoMachines();
+        config.LlamaServer.Optimizations.Enabled = false;
+        return config;
+    }
+
     public static LaunchSelection Select(params string[] ids) => new() { DeviceIds = new HashSet<string>(ids) };
 
     public static LaunchSelection Select(Dictionary<string, int> layers, params string[] ids)

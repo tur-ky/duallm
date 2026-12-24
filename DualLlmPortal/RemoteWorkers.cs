@@ -18,10 +18,14 @@ internal sealed class RemoteWorkers
     // Parses "…/ggml-rpc-server, 7078 MiB" out of nvidia-smi --query-compute-apps output.
     private static readonly Regex MibRegex = new(@"(\d+)\s*MiB", RegexOptions.Compiled);
 
+    /// <summary>A worker this portal started, with the ssh session that keeps it alive.</summary>
+    private sealed record Session(RpcWorker Worker, Process Process);
+
     private readonly PortalConfig _config;
     private readonly object _gate = new();
-    private readonly Dictionary<string, Process> _sessions = new();   // device id -> ssh session
+    private readonly Dictionary<string, Session> _sessions = new();   // endpoint -> running worker
     private readonly HashSet<string> _touchedHosts = new();           // hosts we ever started a worker on
+    private readonly HashSet<string> _hostsServingModel = new();      // hosts whose workers a loaded model is using
 
     // Starts are serialised: a context estimate and a launch can both ask for the same worker, and the
     // second must see the first one's port answering rather than race it to bind.
@@ -35,65 +39,61 @@ internal sealed class RemoteWorkers
         get { lock (_gate) { return _touchedHosts.Count > 0; } }
     }
 
-    /// <summary>The command a host runs to serve one device. Public so it can be tested.</summary>
+    /// <summary>The command a host runs to serve one device on its own. Public so it can be tested.</summary>
     public static string BuildWorkerCommand(HostConfig host, DeviceConfig device)
-        => host.IsWindows
-            ? Shell.PowerShellCommand(BuildWindowsWorkerScript(host, device))
-            : BuildPosixWorkerCommand(host, device);
+        => BuildWorkerCommand(new RpcWorker(host, new[] { device }));
 
-    private static string BuildPosixWorkerCommand(HostConfig host, DeviceConfig device)
+    /// <summary>The command a host runs for a worker. Public so it can be tested.</summary>
+    public static string BuildWorkerCommand(RpcWorker worker)
+        => worker.Host.IsWindows
+            ? Shell.PowerShellCommand(BuildWindowsWorkerScript(worker))
+            : BuildPosixWorkerCommand(worker);
+
+    private static string BuildPosixWorkerCommand(RpcWorker worker)
     {
         // `env` rather than a VAR=value prefix so it works whatever the remote login shell is.
-        var parts = new List<string>();
-        if (device.IsGpu)
-        {
-            parts.Add("env");
-            parts.Add($"CUDA_VISIBLE_DEVICES={device.CudaIndex}");
-        }
-        parts.Add(Shell.PosixQuote(host.RpcServerPath));
-        if (device.IsRam)
-        {
-            // The CPU backend publishes the host's system memory as an ordinary llama.cpp device.
-            parts.Add($"-d CPU -t {device.Threads}");
-        }
-        if (!string.IsNullOrWhiteSpace(device.ExtraArgs))
-        {
-            parts.Add(device.ExtraArgs.Trim());
-        }
-        parts.Add($"-H {host.RpcBindAddress} -p {device.Port}");
-        return string.Join(" ", parts);
+        var pin = worker.CudaVisibleDevices == null ? "" : $"env CUDA_VISIBLE_DEVICES={worker.CudaVisibleDevices} ";
+        return $"{pin}{Shell.PosixQuote(worker.Host.RpcServerPath)} {BuildServerArguments(worker)}";
     }
 
     /// <summary>
-    /// The PowerShell a Windows host runs to serve one device, before it is encoded for ssh. Public so
+    /// The PowerShell a Windows host runs for a worker, before it is encoded for ssh. Public so
     /// it can be tested. The CUDA toolkit's folders go on PATH first because an ssh session does not
     /// always see them, and ggml-rpc-server.exe cannot start without the CUDA runtime DLLs.
     /// </summary>
-    public static string BuildWindowsWorkerScript(HostConfig host, DeviceConfig device)
+    public static string BuildWindowsWorkerScript(RpcWorker worker)
     {
         var lines = new List<string>
         {
             "if ($env:CUDA_PATH) { $env:PATH = \"$env:CUDA_PATH\\bin;$env:CUDA_PATH\\bin\\x64;$env:PATH\" }",
         };
-        if (device.IsGpu)
+        if (worker.CudaVisibleDevices != null)
         {
-            lines.Add($"$env:CUDA_VISIBLE_DEVICES = '{device.CudaIndex}'");
+            lines.Add($"$env:CUDA_VISIBLE_DEVICES = '{worker.CudaVisibleDevices}'");
         }
-
-        var args = new List<string>();
-        if (device.IsRam)
-        {
-            args.Add($"-d CPU -t {device.Threads}");
-        }
-        if (!string.IsNullOrWhiteSpace(device.ExtraArgs))
-        {
-            args.Add(device.ExtraArgs.Trim());
-        }
-        args.Add($"-H {host.RpcBindAddress} -p {device.Port}");
-
-        lines.Add($"& {Shell.PowerShellQuote(host.RpcServerPath)} {string.Join(" ", args)}");
+        lines.Add($"& {Shell.PowerShellQuote(worker.Host.RpcServerPath)} {BuildServerArguments(worker, quoteDevices: true)}");
         lines.Add("exit $LASTEXITCODE");
         return string.Join("; ", lines);
+    }
+
+    private static string BuildServerArguments(RpcWorker worker, bool quoteDevices = false)
+    {
+        var args = new List<string>();
+        if (worker.DeviceArgument != null)
+        {
+            // PowerShell splits an unquoted "CUDA0,CUDA1" into two arguments.
+            args.Add($"-d {(quoteDevices && worker.Devices.Count > 1 ? $"'{worker.DeviceArgument}'" : worker.DeviceArgument)}");
+        }
+        if (!worker.ServesGpus)
+        {
+            args.Add($"-t {worker.Devices[0].Threads}");
+        }
+        if (worker.ExtraArgs.Length > 0)
+        {
+            args.Add(worker.ExtraArgs);
+        }
+        args.Add($"-H {worker.Host.RpcBindAddress} -p {worker.Port}");
+        return string.Join(" ", args);
     }
 
     /// <summary>The command that stops every worker on a host. Public so it can be tested.</summary>
@@ -134,20 +134,109 @@ internal sealed class RemoteWorkers
                 "& nvidia-smi " + string.Join(" ", args.Select(Shell.PowerShellQuote)) + "; exit $LASTEXITCODE")
             : "nvidia-smi " + string.Join(" ", args);
 
-    /// <summary>
-    /// Makes sure the worker for <paramref name="device"/> is accepting connections, starting it if
-    /// not. Returns immediately when it already is (from a context estimate a moment ago, or an
-    /// earlier launch). Throws with a readable reason when it cannot be brought up.
-    /// </summary>
-    public async Task EnsureRunningAsync(DeviceConfig device)
+    /// <summary>Lists the full command line of every rpc-server process on a host, one per line.</summary>
+    public static string BuildListCommand(HostConfig host)
     {
-        var host = _config.HostOf(device)
-            ?? throw new InvalidOperationException($"Device \"{device.Label}\" has no remote host.");
+        var path = host.RpcServerPath.Replace('\\', '/');
+        if (host.IsWindows)
+        {
+            var filter = Shell.PowerShellQuote($"Name = '{Path.GetFileNameWithoutExtension(path)}.exe'");
+            return Shell.PowerShellCommand(
+                $"Get-CimInstance Win32_Process -Filter {filter} | ForEach-Object {{ $_.CommandLine }}; exit 0");
+        }
+        return $"ps -eo args= | grep -F {Shell.PosixQuote(Path.GetFileName(path))} | grep -vF grep; true";
+    }
+
+    /// <summary>
+    /// Whether two workers cannot run side by side in their present shape: they want the same port or the
+    /// same card, and are not simply the same worker.
+    /// </summary>
+    public static bool Conflicts(RpcWorker wanted, RpcWorker running)
+        => wanted.Host.Id == running.Host.Id &&
+           BuildWorkerCommand(wanted) != BuildWorkerCommand(running) &&
+           (wanted.Port == running.Port || wanted.Devices.Any(d => running.Devices.Any(r => r.Id == d.Id)));
+
+    /// <summary>
+    /// Whether the process on <paramref name="worker"/>'s port serves the devices llama-server is about to
+    /// be told about. <paramref name="listing"/> is the output of <see cref="BuildListCommand"/>, or null
+    /// when it could not be read; then only a worker for a single device is taken on trust, because with
+    /// several a wrong guess leaves llama-server naming devices that do not exist.
+    /// </summary>
+    public static bool ServesSameDevices(string? listing, RpcWorker worker)
+    {
+        var portPattern = new Regex($@"(^|\s)(-p|--port)[\s=]+{worker.Port}(\s|$)");
+        var process = listing?.Split('\n').Select(line => line.Trim()).FirstOrDefault(line => portPattern.IsMatch(line));
+        if (process == null) return worker.Devices.Count == 1;
+
+        var devices = Regex.Match(process, @"(?:^|\s)(?:-d|--device)[\s=]+(\S+)");
+        return (devices.Success ? devices.Groups[1].Value.Trim('\'', '"') : null) == worker.DeviceArgument;
+    }
+
+    /// <summary>
+    /// Clears the way for a set of workers: stops any of ours that hold the same ports or cards in another
+    /// shape, for example a one-card worker on the port a two-card one now needs. Pass every worker the
+    /// caller is going to start, because a host is cleared as a whole.
+    /// </summary>
+    /// <param name="replaceUnknown">
+    /// What to do about a worker this portal did not start and cannot use. A launch replaces it. A mere
+    /// measurement must not, since somebody may be using it, so it fails with a readable reason.
+    /// </param>
+    public async Task PrepareAsync(IReadOnlyList<RpcWorker> workers, bool replaceUnknown)
+    {
+        await _startLock.WaitAsync();
+        try
+        {
+            foreach (var group in workers.GroupBy(w => w.Host.Id))
+            {
+                var host = group.First().Host;
+                ThrowIfServingModel(host);
+
+                if (group.Any(wanted => RunningOn(host).Any(running => Conflicts(wanted, running))))
+                {
+                    await ClearHostAsync(host, group);
+                    continue;
+                }
+
+                var unknown = new List<RpcWorker>();
+                foreach (var wanted in group.Where(w => !IsRunning(w)))
+                {
+                    if (await Shell.IsReachableAsync(host.Address, wanted.Port, 1500)) unknown.Add(wanted);
+                }
+                if (unknown.Count == 0) continue;
+
+                var listing = await Shell.RunSshCaptureAsync(host, BuildListCommand(host));
+                var misfit = unknown.FirstOrDefault(w => !ServesSameDevices(listing, w));
+                if (misfit == null) continue;
+
+                if (!replaceUnknown)
+                {
+                    throw new InvalidOperationException(
+                        $"Another program's worker holds {misfit.Endpoint} and does not serve {misfit.Label}. " +
+                        "Launching a model replaces it.");
+                }
+                await ClearHostAsync(host, group);
+            }
+        }
+        finally
+        {
+            _startLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Makes sure <paramref name="worker"/> is accepting connections, starting it if not. Returns
+    /// immediately when it already is (from a context estimate a moment ago, or an earlier launch).
+    /// Throws with a readable reason when it cannot be brought up. Call <see cref="PrepareAsync"/> first.
+    /// </summary>
+    public async Task EnsureRunningAsync(RpcWorker worker)
+    {
+        var host = worker.Host;
 
         await _startLock.WaitAsync();
         try
         {
-            if (await Shell.IsReachableAsync(host.Address, device.Port, 1500))
+            ThrowIfServingModel(host);
+            if (await Shell.IsReachableAsync(host.Address, worker.Port, 1500))
             {
                 return;
             }
@@ -162,12 +251,92 @@ internal sealed class RemoteWorkers
                 await Task.Run(() => KillRemoteWorkers(host, force: false, timeoutMs: 15000));
             }
 
-            await StartSessionAsync(host, device);
+            await StartSessionAsync(worker);
         }
         finally
         {
             _startLock.Release();
         }
+    }
+
+    /// <summary>
+    /// Records that a loaded model is using these workers. Until <see cref="StopAll"/>, nothing may measure
+    /// through them or restart them: a worker talks to one client at a time, so a second one would wait
+    /// for as long as the model stays loaded.
+    /// </summary>
+    public void MarkServingModel(IEnumerable<RpcWorker> workers)
+    {
+        lock (_gate) { _hostsServingModel.UnionWith(workers.Select(w => w.Host.Id)); }
+    }
+
+    /// <summary>True when a loaded model is using any of the hosts these workers run on.</summary>
+    public bool IsServingModel(IEnumerable<RpcWorker> workers)
+    {
+        lock (_gate) { return workers.Any(w => _hostsServingModel.Contains(w.Host.Id)); }
+    }
+
+    private void ThrowIfServingModel(HostConfig host)
+    {
+        lock (_gate)
+        {
+            if (!_hostsServingModel.Contains(host.Id)) return;
+        }
+        throw new InvalidOperationException(
+            $"The loaded model is using the workers on {host.DisplayName}. Stop it first.");
+    }
+
+    private List<RpcWorker> RunningOn(HostConfig host)
+    {
+        lock (_gate)
+        {
+            return _sessions.Values
+                .Where(s => s.Worker.Host.Id == host.Id && !s.Process.HasExited)
+                .Select(s => s.Worker)
+                .ToList();
+        }
+    }
+
+    private bool IsRunning(RpcWorker worker)
+        => RunningOn(worker.Host).Any(running => BuildWorkerCommand(running) == BuildWorkerCommand(worker));
+
+    /// <summary>Stops every worker on a host and waits until the ports <paramref name="wanted"/> needs are free.</summary>
+    private async Task ClearHostAsync(HostConfig host, IEnumerable<RpcWorker> wanted)
+    {
+        List<Session> sessions;
+        lock (_gate)
+        {
+            _touchedHosts.Add(host.Id);
+            sessions = _sessions.Values.Where(s => s.Worker.Host.Id == host.Id).ToList();
+            foreach (var session in sessions) _sessions.Remove(session.Worker.Endpoint);
+        }
+
+        await Task.Run(() =>
+        {
+            foreach (var session in sessions) EndSession(session);
+            KillRemoteWorkers(host, force: true, timeoutMs: 15000);
+        });
+
+        // A new worker that starts before the old one has let go of the port exits at once, and the old
+        // one would answer in its place.
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(15);
+        foreach (var worker in wanted)
+        {
+            while (await Shell.IsReachableAsync(host.Address, worker.Port, 1000))
+            {
+                if (DateTime.UtcNow > deadline)
+                {
+                    throw new InvalidOperationException(
+                        $"Could not free {worker.Endpoint} for {worker.Label}: something on {host.DisplayName} still listens there.");
+                }
+                await Task.Delay(300);
+            }
+        }
+    }
+
+    private static void EndSession(Session session)
+    {
+        Shell.KillTree(session.Process);
+        try { session.Process.Dispose(); } catch { }
     }
 
     private async Task<bool> AnyWorkerReachableAsync(HostConfig host)
@@ -178,9 +347,10 @@ internal sealed class RemoteWorkers
         return (await Task.WhenAll(probes)).Any(reachable => reachable);
     }
 
-    private async Task StartSessionAsync(HostConfig host, DeviceConfig device)
+    private async Task StartSessionAsync(RpcWorker worker)
     {
-        var psi = Shell.Ssh(host, BuildWorkerCommand(host, device));
+        var host = worker.Host;
+        var psi = Shell.Ssh(host, BuildWorkerCommand(worker));
         var stderrTail = new StringBuilder();
 
         var process = new Process { StartInfo = psi };
@@ -196,7 +366,7 @@ internal sealed class RemoteWorkers
         };
 
         process.Start();
-        lock (_gate) { _sessions[device.Id] = process; }
+        lock (_gate) { _sessions[worker.Endpoint] = new Session(worker, process); }
 
         // The server runs in the foreground, so its log streams back through these pipes for the life
         // of the session. Left undrained they fill and stall the remote worker.
@@ -210,7 +380,7 @@ internal sealed class RemoteWorkers
         var deadline = DateTime.UtcNow + timeout;
         while (DateTime.UtcNow < deadline)
         {
-            if (await Shell.IsReachableAsync(host.Address, device.Port, 2000))
+            if (await Shell.IsReachableAsync(host.Address, worker.Port, 2000))
             {
                 return;
             }
@@ -220,7 +390,7 @@ internal sealed class RemoteWorkers
                 string tail;
                 lock (stderrTail) { tail = stderrTail.ToString().Trim(); }
                 throw new Exception(
-                    $"The ssh session that starts the worker for {device.Label} on {host.DisplayName} " +
+                    $"The ssh session that starts the worker for {worker.Label} on {host.DisplayName} " +
                     $"exited early (code {process.ExitCode}). Check that 'ssh {host.Ssh}' works without a " +
                     $"password and that {host.RpcServerPath} exists." +
                     (tail.Length > 0 ? $"\n\n{tail}" : ""));
@@ -230,7 +400,7 @@ internal sealed class RemoteWorkers
         }
 
         throw new Exception(
-            $"Started the worker for {device.Label} on {host.DisplayName} but {host.Address}:{device.Port} " +
+            $"Started the worker for {worker.Label} on {host.DisplayName} but {worker.Endpoint} " +
             $"never began accepting connections within {timeout.TotalSeconds:0}s. That device would not be used.");
     }
 
@@ -242,20 +412,17 @@ internal sealed class RemoteWorkers
     /// </summary>
     public void StopAll()
     {
-        List<Process> sessions;
+        List<Session> sessions;
         List<string> hostIds;
         lock (_gate)
         {
             sessions = _sessions.Values.ToList();
             _sessions.Clear();
+            _hostsServingModel.Clear();
             hostIds = _touchedHosts.ToList();
         }
 
-        foreach (var session in sessions)
-        {
-            Shell.KillTree(session);
-            try { session.Dispose(); } catch { }
-        }
+        foreach (var session in sessions) EndSession(session);
 
         foreach (var hostId in hostIds)
         {

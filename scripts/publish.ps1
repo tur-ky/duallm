@@ -54,7 +54,13 @@ function Test-StagedPortal([string]$exe) {
     $env:DUALLM_CONFIG = $config
     $process = $null
     try {
-        $process = Start-Process -FilePath $exe -ArgumentList '--headless' -PassThru -WindowStyle Hidden
+        # UseShellExecute=$false avoids ShellExecuteEx stalls in headless/automated shells.
+        $psi = [System.Diagnostics.ProcessStartInfo]::new($exe, '--headless')
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.EnvironmentVariables['DUALLM_HOME'] = $home_
+        $psi.EnvironmentVariables['DUALLM_CONFIG'] = $config
+        $process = [System.Diagnostics.Process]::Start($psi)
         $deadline = (Get-Date).AddSeconds(30)
         while ((Get-Date) -lt $deadline) {
             if ($process.HasExited) { throw "the portal exited straight away (exit code $($process.ExitCode))." }
@@ -67,7 +73,7 @@ function Test-StagedPortal([string]$exe) {
         throw 'the portal started but its control API did not answer within 30 s.'
     }
     finally {
-        if ($process -and -not $process.HasExited) { & taskkill /PID $process.Id /T /F | Out-Null; $process.WaitForExit(5000) | Out-Null }
+        if ($process -and -not $process.HasExited) { try { $process.Kill($true) } catch { & taskkill /PID $process.Id /T /F | Out-Null }; $process.WaitForExit(5000) | Out-Null }
         Remove-Item Env:DUALLM_HOME, Env:DUALLM_CONFIG -ErrorAction SilentlyContinue
         Remove-Item $home_ -Recurse -Force -ErrorAction SilentlyContinue
     }
