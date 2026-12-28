@@ -38,6 +38,12 @@ namespace DualLlmPortal
 
         public uint EmbeddingLength { get; private set; }
 
+        /// <summary>Vocabulary size (token count), or 0 when absent from the header.</summary>
+        public uint VocabSize { get; private set; }
+
+        /// <summary>Total GGUF file size in bytes.</summary>
+        public long FileSizeBytes { get; private set; }
+
         /// <summary>For a draft model that feeds on its target's hidden state: the target's embedding length.</summary>
         public uint OutputEmbeddingLength { get; private set; }
 
@@ -99,6 +105,7 @@ namespace DualLlmPortal
             {
                 using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite,
                                                   64 * 1024, FileOptions.SequentialScan);
+                result.FileSizeBytes = stream.Length;
                 using var reader = new BinaryReader(stream, Encoding.UTF8, leaveOpen: true);
 
                 if (reader.ReadUInt32() != Magic)
@@ -122,7 +129,21 @@ namespace DualLlmPortal
                     var key = ReadString(reader);
                     var type = reader.ReadUInt32();
 
+                    if (key == "tokenizer.ggml.tokens" && type == TypeArray)
+                    {
+                        var elementType = reader.ReadUInt32();
+                        var count = reader.ReadUInt64();
+                        result.VocabSize = (uint)Math.Min(count, uint.MaxValue);
+                        if (result.TrainingContext > 0 && result.PredictionLayers == 0)
+                        {
+                            return result;
+                        }
+                        SkipArrayElements(reader, elementType, count);
+                        continue;
+                    }
+
                     if (key.StartsWith("tokenizer.", StringComparison.Ordinal) &&
+                        type == TypeArray &&
                         result.TrainingContext > 0 && result.PredictionLayers == 0)
                     {
                         return result;
@@ -170,6 +191,7 @@ namespace DualLlmPortal
                 case "block_count": BlockCount = ReadUnsigned(reader, type); return true;
                 case "embedding_length": EmbeddingLength = ReadUnsigned(reader, type); return true;
                 case "embedding_length_out": OutputEmbeddingLength = ReadUnsigned(reader, type); return true;
+                case "vocab_size": VocabSize = ReadUnsigned(reader, type); return true;
                 case "nextn_predict_layers": PredictionLayers = ReadUnsigned(reader, type); return true;
                 case "attention.head_count": _headCount = ReadUnsigned(reader, type); return true;
                 case "attention.head_count_kv": _headCountKv = ReadUnsigned(reader, type); return true;
@@ -283,26 +305,7 @@ namespace DualLlmPortal
             {
                 var elementType = reader.ReadUInt32();
                 var count = reader.ReadUInt64();
-
-                if (elementType == TypeString)
-                {
-                    // Strings are variable length, so each one has to be stepped over individually.
-                    // This is the tokenizer vocabulary in practice.
-                    for (ulong i = 0; i < count; i++)
-                    {
-                        var length = reader.ReadUInt64();
-                        Seek(reader, (long)length);
-                    }
-                    return;
-                }
-
-                if (elementType == TypeArray)
-                {
-                    // Nested arrays have no fixed stride, so there is nothing to seek past.
-                    throw new InvalidDataException("nested GGUF arrays are not supported");
-                }
-
-                Seek(reader, (long)count * FixedSize(elementType));
+                SkipArrayElements(reader, elementType, count);
                 return;
             }
 
@@ -314,6 +317,29 @@ namespace DualLlmPortal
             }
 
             Seek(reader, FixedSize(type));
+        }
+
+        private static void SkipArrayElements(BinaryReader reader, uint elementType, ulong count)
+        {
+            if (elementType == TypeString)
+            {
+                // Strings are variable length, so each one has to be stepped over individually.
+                // This is the tokenizer vocabulary in practice.
+                for (ulong i = 0; i < count; i++)
+                {
+                    var length = reader.ReadUInt64();
+                    Seek(reader, (long)length);
+                }
+                return;
+            }
+
+            if (elementType == TypeArray)
+            {
+                // Nested arrays have no fixed stride, so there is nothing to seek past.
+                throw new InvalidDataException("nested GGUF arrays are not supported");
+            }
+
+            Seek(reader, (long)count * FixedSize(elementType));
         }
 
         private static int FixedSize(uint type) => type switch
