@@ -104,5 +104,33 @@ public class ContextEstimatorTests
 
     [Fact]
     public void The_tensor_split_respects_margins_and_reservations()
-        => Assert.Equal("6988,7500", ContextEstimator.TensorSplitFor(new[] { Gpu("CUDA0", 9000, reserved: 1000), Gpu("RPC0", 8000) }));
+    {
+        Assert.Equal("7500,6988", ContextEstimator.TensorSplitFor(new[] { Gpu("CUDA0", 9000, reserved: 1000), Gpu("RPC0", 8000) }));
+        Assert.Equal("7500,6500", ContextEstimator.TensorSplitFor(new[] { Gpu("CUDA0", 9000, reserved: 1000), Gpu("RPC0", 8000) }, lastGpuReserveMib: 1000));
+    }
+
+    [Fact]
+    public void Last_gpu_split_reserve_scales_with_vocab_and_ubatch()
+    {
+        var llama = new LlamaServerConfig();
+        var opt = OptimizationSettings.Resolve(llama, new OptimizationOverrides(Enabled: true));
+        var raw = OptimizationSettings.Resolve(llama, new OptimizationOverrides(Enabled: false));
+
+        var fallback = new LaunchExtras(opt, llama, model: null, mmprojPath: null, draftPath: null, draft: null, mmprojMib: 0, draftMib: 0);
+        Assert.Equal(LaunchPlan.DefaultLastGpuReserveMib, fallback.LastGpuSplitReserveMib);
+
+        var largeVocab = SyntheticGguf.Read(new()
+        {
+            ["qwen35.context_length"] = 262144u,
+            ["qwen35.block_count"] = 65u,
+            ["qwen35.embedding_length"] = 5120u,
+            ["qwen35.vocab_size"] = 248320u,
+        }, "qwen35");
+
+        var optExtras = new LaunchExtras(opt, llama, largeVocab, mmprojPath: null, draftPath: null, draft: null, mmprojMib: 0, draftMib: 0);
+        var rawExtras = new LaunchExtras(raw, llama, largeVocab, mmprojPath: null, draftPath: null, draft: null, mmprojMib: 0, draftMib: 0);
+
+        Assert.True(optExtras.LastGpuSplitReserveMib > rawExtras.LastGpuSplitReserveMib);
+        Assert.True(optExtras.LastGpuSplitReserveMib > 1000);
+    }
 }

@@ -202,6 +202,9 @@ public sealed record OptimizationSettings
 
     public int ParallelSlots => _parallelSlots;
 
+    /// <summary>Physical micro-batch size llama.cpp will run with (512 is llama.cpp's own default).</summary>
+    public int EffectiveUbatchSize => Enabled ? (_ubatchSize ?? OptimizationDefaults.UbatchSize) : 512;
+
     public static OptimizationSettings Resolve(LlamaServerConfig llama, OptimizationOverrides? overrides = null)
     {
         var config = llama.Optimizations;

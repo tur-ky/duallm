@@ -339,11 +339,19 @@ public sealed class LaunchPlan
     }
 
     /// <summary>
-    /// Computes a llama.cpp <c>-ts</c> split proportional to each GPU's usable memory (<paramref name="usableMib"/>),
-    /// discounting the first GPU by 512 MiB so non-split tensors (output/token_embd) do not crowd it, and
-    /// reserving 0 for RAM devices. Returns null when fewer than two GPUs are selected or any GPU lacks a reading.
+    /// Fallback last-GPU tensor-split discount in MiB when model metadata is unavailable.
     /// </summary>
-    public static string? BuildTensorSplit(IReadOnlyList<(bool IsRam, double UsableMib)> devices)
+    public const double DefaultLastGpuReserveMib = 512;
+
+    /// <summary>
+    /// Computes a llama.cpp <c>-ts</c> split proportional to each GPU's usable memory (<paramref name="usableMib"/>),
+    /// discounting the last GPU by <paramref name="lastGpuReserveMib"/> so the output projection and logits
+    /// compute buffer (<c>dev_output</c>, which llama.cpp places on the final GPU while keeping
+    /// <c>token_embd</c> on the CPU) do not crowd it, and reserving 0 for RAM devices. Returns null when
+    /// fewer than two GPUs are selected or any GPU lacks a reading.
+    /// </summary>
+    public static string? BuildTensorSplit(IReadOnlyList<(bool IsRam, double UsableMib)> devices,
+                                           double lastGpuReserveMib = DefaultLastGpuReserveMib)
     {
         if (devices.Count(d => !d.IsRam) < 2)
         {
@@ -354,15 +362,24 @@ public sealed class LaunchPlan
             return null;
         }
 
-        var firstGpuSeen = false;
-        return string.Join(",", devices.Select(d =>
+        var lastGpuIndex = -1;
+        for (var i = devices.Count - 1; i >= 0; i--)
+        {
+            if (!devices[i].IsRam)
+            {
+                lastGpuIndex = i;
+                break;
+            }
+        }
+
+        var reserve = Math.Max(0, lastGpuReserveMib);
+        return string.Join(",", devices.Select((d, index) =>
         {
             if (d.IsRam) return "0";
             var weight = d.UsableMib;
-            if (!firstGpuSeen)
+            if (index == lastGpuIndex && reserve > 0 && weight > 512)
             {
-                firstGpuSeen = true;
-                if (weight > 512) weight = Math.Max(512, weight - 512);
+                weight = Math.Max(512, weight - reserve);
             }
             return Math.Max(1, (long)Math.Round(weight)).ToString();
         }));

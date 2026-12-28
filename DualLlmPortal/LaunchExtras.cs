@@ -75,6 +75,41 @@ public sealed class LaunchExtras
         => DraftPath == null && Model is { HasBuiltInMtp: true } && SpecTypes?.Split(',').Contains(Speculation.Mtp) == true;
 
     /// <summary>
+    /// Extra MiB to discount from the last GPU's <c>-ts</c> weight so llama.cpp places fewer layers on it.
+    /// llama.cpp keeps <c>token_embd</c> on CPU and puts <c>output.weight</c> (or its tied duplicate) plus
+    /// the fp32 logits compute buffer on <c>dev_output</c> (the final GPU), while counting <c>dev_output</c>
+    /// as just one normal layer slot in <c>-ts</c>. Only biases the split — never subtracted from
+    /// <see cref="EstimatorDevice.UsableMib"/>, because llama-fit-params already measures those buffers.
+    /// </summary>
+    public double LastGpuSplitReserveMib
+    {
+        get
+        {
+            if (Model == null || Model.VocabSize == 0)
+            {
+                return LaunchPlan.DefaultLastGpuReserveMib;
+            }
+
+            // Logits compute buffer on dev_output (fp32 = 4 bytes/elem); other GPUs also carry attention
+            // compute buffers at working context, so only the ~40% excess shifts the layer balance.
+            var logitsMib = Model.VocabSize * (double)_settings.EffectiveUbatchSize * 4.0 / BytesPerMib;
+
+            // Output head weight (~0.75 B/param across Q4_K_M/Q6_K) minus one average layer slot that
+            // llama.cpp already allocates to dev_output when dividing n_layer + 1 by -ts.
+            var outputWeightMib = Model.EmbeddingLength > 0
+                ? Model.VocabSize * (double)Model.EmbeddingLength * 0.75 / BytesPerMib
+                : 0;
+            var modelMib = Model.FileSizeBytes / BytesPerMib;
+            var avgLayerMib = Model.BlockCount > 0 && modelMib > outputWeightMib
+                ? (modelMib - outputWeightMib) / Model.BlockCount
+                : 0;
+            var outputExcessMib = Math.Max(0, outputWeightMib - avgLayerMib);
+
+            return outputExcessMib + 0.40 * logitsMib;
+        }
+    }
+
+    /// <summary>
     /// The plan's devices as the estimator wants them, with everything above reserved. Free memory is
     /// still to be filled in.
     /// </summary>

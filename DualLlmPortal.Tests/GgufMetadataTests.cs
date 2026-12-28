@@ -19,7 +19,24 @@ public class GgufMetadataTests
         Assert.True(moe.IsMoe);
         Assert.Equal((128u, 8u), (moe.ExpertCount, moe.ExpertUsedCount));
         Assert.Equal((262144u, 2816u), (moe.TrainingContext, moe.EmbeddingLength));
+        Assert.Equal(1u, moe.VocabSize);
         Assert.False(SyntheticGguf.WithPredictionHead().IsMoe);
+    }
+
+    [Fact]
+    public void Vocab_size_is_read_past_tokenizer_model_strings()
+    {
+        var metadata = SyntheticGguf.Read(new()
+        {
+            ["qwen35.context_length"] = 262144u,
+            ["qwen35.embedding_length"] = 5120u,
+            ["tokenizer.ggml.model"] = "gpt2",
+            ["tokenizer.ggml.pre"] = "qwen2",
+            ["tokenizer.ggml.tokens"] = new[] { "a", "b", "c", "d" },
+        }, "qwen35");
+
+        Assert.Equal(4u, metadata.VocabSize);
+        Assert.True(metadata.FileSizeBytes > 0);
     }
 
     [Fact]

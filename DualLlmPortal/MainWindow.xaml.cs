@@ -842,7 +842,8 @@ namespace DualLlmPortal
             var vramDeviceCount = devices.Count(d => !d.IsRam);
 
             var estimate = await ContextEstimator.EstimateAsync(
-                FitParamsExecutable, model.Path, plan, devices, _config.LlamaServer, cancel);
+                FitParamsExecutable, model.Path, plan, devices, _config.LlamaServer, cancel,
+                lastGpuReserveMib: extras.LastGpuSplitReserveMib);
             cancel.ThrowIfCancellationRequested();
 
             if (estimate.Error != null)
@@ -1170,7 +1171,7 @@ namespace DualLlmPortal
                 var devices = execExtras.DevicesOf(plan);
                 await PopulateFreeVramAsync(plan, devices);
                 cancel.ThrowIfCancellationRequested();
-                tensorSplit = ContextEstimator.TensorSplitFor(devices);
+                tensorSplit = ContextEstimator.TensorSplitFor(devices, execExtras.LastGpuSplitReserveMib);
             }
 
             var report = LaunchReport.For(_config, plan, execExtras, moeCacheMib);
@@ -1245,8 +1246,9 @@ namespace DualLlmPortal
             await PopulateFreeVramAsync(plan, devices);
             cancel.ThrowIfCancellationRequested();
             var check = await ContextEstimator.CheckAsync(
-                FitParamsExecutable, modelPath, contextSize, plan, devices, _config.LlamaServer, expertsInRam, cancel);
-            return (check, ContextEstimator.TensorSplitFor(devices));
+                FitParamsExecutable, modelPath, contextSize, plan, devices, _config.LlamaServer, expertsInRam, cancel,
+                lastGpuReserveMib: extras.LastGpuSplitReserveMib);
+            return (check, ContextEstimator.TensorSplitFor(devices, extras.LastGpuSplitReserveMib));
         }
 
         /// <summary>
@@ -2053,7 +2055,8 @@ __UPSERTS__
                 var localDevices = extras.DevicesOf(localPlan);
                 await PopulateFreeVramAsync(localPlan, localDevices);
                 var localEst = await ContextEstimator.EstimateAsync(
-                    FitParamsExecutable, model.Path, localPlan, localDevices, _config.LlamaServer, CancellationToken.None);
+                    FitParamsExecutable, model.Path, localPlan, localDevices, _config.LlamaServer, CancellationToken.None,
+                    lastGpuReserveMib: extras.LastGpuSplitReserveMib);
                 var minLocalContext = trainingContext > 0 ? Math.Min(65536, (int)trainingContext) : 65536;
                 if (localEst.Error == null && localEst.MaxContext >= minLocalContext)
                 {
@@ -2078,7 +2081,7 @@ __UPSERTS__
                     ContextEstimator.ReserveMoeCache(localDevices, OptimizationDefaults.PreferredLocalMoeCacheMib + 512);
                     var cachedEst = await ContextEstimator.EstimateAsync(
                         FitParamsExecutable, model.Path, localPlan, localDevices, _config.LlamaServer,
-                        CancellationToken.None, expertsInRam: true);
+                        CancellationToken.None, expertsInRam: true, lastGpuReserveMib: extras.LastGpuSplitReserveMib);
                     if (cachedEst.Error == null && cachedEst.MaxContext >= minLocalContext)
                     {
                         plan = localPlan;
@@ -2106,7 +2109,19 @@ __UPSERTS__
                 await PopulateFreeVramAsync(plan, estimateDevices);
 
                 estimate = await ContextEstimator.EstimateAsync(
-                    FitParamsExecutable, model.Path, plan, estimateDevices, _config.LlamaServer, CancellationToken.None);
+                    FitParamsExecutable, model.Path, plan, estimateDevices, _config.LlamaServer, CancellationToken.None,
+                    lastGpuReserveMib: extras.LastGpuSplitReserveMib);
+                if (estimate.Error == null && estimate.MaxContext > 65536)
+                {
+                    // Same 5% cushion used for local-only fits above 65k: protects remote cards from
+                    // nonlinear compute growth and CUDA/cuBLAS context overhead beyond the 65k probe.
+                    estimate = new ContextEstimate
+                    {
+                        MaxContext = Math.Max(65536, (int)(estimate.MaxContext * 0.95)),
+                        LimitingDevice = estimate.LimitingDevice,
+                        KibPerToken = estimate.KibPerToken,
+                    };
+                }
             }
 
             if (estimate.Error != null)

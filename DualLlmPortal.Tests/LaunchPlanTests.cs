@@ -182,12 +182,14 @@ public class LaunchPlanTests
     }
 
     [Fact]
-    public void Tensor_split_follows_device_order_and_ignores_single_gpu()
+    public void Tensor_split_follows_device_order_and_discounts_last_gpu()
     {
         Assert.Null(LaunchPlan.BuildTensorSplit(new[] { (false, 9000.0) }));
         Assert.Null(LaunchPlan.BuildTensorSplit(new[] { (false, 9000.0), (false, -1.0) }));
-        Assert.Equal("8454,7143,7184", LaunchPlan.BuildTensorSplit(new[] { (false, 8966.2), (false, 7142.8), (false, 7184.0) }));
-        Assert.Equal("8454,7143,0", LaunchPlan.BuildTensorSplit(new[] { (false, 8966.0), (false, 7143.0), (true, 0.0) }));
+        Assert.Equal("8966,7143,6672", LaunchPlan.BuildTensorSplit(new[] { (false, 8966.2), (false, 7142.8), (false, 7184.0) }));
+        Assert.Equal("8966,6631,0", LaunchPlan.BuildTensorSplit(new[] { (false, 8966.0), (false, 7143.0), (true, 0.0) }));
+        Assert.Equal("8966,7143,5941", LaunchPlan.BuildTensorSplit(new[] { (false, 8966.0), (false, 7143.0), (false, 7184.0) }, lastGpuReserveMib: 1243));
+        Assert.Equal("8966,512", LaunchPlan.BuildTensorSplit(new[] { (false, 8966.0), (false, 900.0) }, lastGpuReserveMib: 1243));
 
         var args = LaunchPlan.Build(RawTwoMachines(), Select("localGpu", "gpuA"))
             .BuildArguments(Model, 4096, false, tensorSplit: "8966,7143");

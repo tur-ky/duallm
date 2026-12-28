@@ -144,8 +144,9 @@ namespace DualLlmPortal
         }
 
         /// <summary>The -ts value for a launch on these devices; null when llama.cpp should decide.</summary>
-        public static string? TensorSplitFor(IReadOnlyList<EstimatorDevice> devices)
-            => LaunchPlan.BuildTensorSplit(devices.Select(d => (d.IsRam, d.UsableMib)).ToList());
+        public static string? TensorSplitFor(IReadOnlyList<EstimatorDevice> devices,
+                                             double lastGpuReserveMib = LaunchPlan.DefaultLastGpuReserveMib)
+            => LaunchPlan.BuildTensorSplit(devices.Select(d => (d.IsRam, d.UsableMib)).ToList(), lastGpuReserveMib);
 
         /// <summary>
         /// Runs the two probes and solves for the largest context that fits every device.
@@ -158,7 +159,8 @@ namespace DualLlmPortal
             IReadOnlyList<EstimatorDevice> devices,
             LlamaServerConfig llama,
             CancellationToken cancel,
-            bool expertsInRam = false)
+            bool expertsInRam = false,
+            double lastGpuReserveMib = LaunchPlan.DefaultLastGpuReserveMib)
         {
             if (!File.Exists(fitParamsExe))
             {
@@ -171,7 +173,7 @@ namespace DualLlmPortal
                 return new ContextEstimate { MaxContext = int.MaxValue };
             }
 
-            var tensorSplit = TensorSplitFor(devices);
+            var tensorSplit = TensorSplitFor(devices, lastGpuReserveMib);
             var low = await RunProbeAsync(
                 fitParamsExe, plan.BuildProbeArguments(modelPath, ProbeLow, tensorSplit, expertsInRam), llama, plan.CudaVisibleDevices, cancel);
             var high = low == null ? null : await RunProbeAsync(
@@ -254,14 +256,15 @@ namespace DualLlmPortal
             IReadOnlyList<EstimatorDevice> devices,
             LlamaServerConfig llama,
             bool expertsInRam,
-            CancellationToken cancel)
+            CancellationToken cancel,
+            double lastGpuReserveMib = LaunchPlan.DefaultLastGpuReserveMib)
         {
             if (devices.Count == 0 || !File.Exists(fitParamsExe))
             {
                 return FitCheck.Unknown;
             }
 
-            var arguments = plan.BuildProbeArguments(modelPath, contextSize, TensorSplitFor(devices), expertsInRam);
+            var arguments = plan.BuildProbeArguments(modelPath, contextSize, TensorSplitFor(devices, lastGpuReserveMib), expertsInRam);
             var used = await RunProbeAsync(fitParamsExe, arguments, llama, plan.CudaVisibleDevices, cancel);
             return used == null ? FitCheck.Unknown : Compare(devices, used, contextSize);
         }
