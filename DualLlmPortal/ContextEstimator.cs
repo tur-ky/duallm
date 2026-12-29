@@ -66,6 +66,12 @@ namespace DualLlmPortal
         public double KibPerToken { get; init; }
 
         public string? Error { get; init; }
+
+        /// <summary>Host RAM estimated by llama-fit-params (model + context + compute), in MiB. 0 when unread.</summary>
+        public double HostMib { get; init; }
+
+        /// <summary>Total GPU-resident model weights at the low probe, in MiB. 0 when unread.</summary>
+        public double GpuModelMib { get; init; }
     }
 
     /// <summary>Whether a launch fits at one context size, and what it would leave free.</summary>
@@ -74,10 +80,14 @@ namespace DualLlmPortal
     /// Memory left per GPU after the model, reservations and margins, by llama.cpp device name. Negative
     /// where it does not fit; empty when nothing could be measured.
     /// </param>
-    public sealed record FitCheck(bool Fits, IReadOnlyDictionary<string, double> SpareMib)
+    public sealed record FitCheck(bool Fits, IReadOnlyDictionary<string, double> SpareMib,
+                                  double HostMib = 0, double GpuModelMib = 0)
     {
         public static readonly FitCheck Unknown = new(false, new Dictionary<string, double>());
     }
+
+    /// <summary>Minimal <c>-ncmoe</c> layer count and rebalanced <c>-ts</c> that fit a multi-GPU MoE launch.</summary>
+    public sealed record ExpertOffloadPlan(int Layers, string? TensorSplit, FitCheck Check);
 
     /// <summary>
     /// Works out how much context actually fits, by asking llama.cpp rather than reimplementing its
@@ -145,8 +155,150 @@ namespace DualLlmPortal
 
         /// <summary>The -ts value for a launch on these devices; null when llama.cpp should decide.</summary>
         public static string? TensorSplitFor(IReadOnlyList<EstimatorDevice> devices,
-                                             double lastGpuReserveMib = LaunchPlan.DefaultLastGpuReserveMib)
-            => LaunchPlan.BuildTensorSplit(devices.Select(d => (d.IsRam, d.UsableMib)).ToList(), lastGpuReserveMib);
+                                             double lastGpuReserveMib = LaunchPlan.DefaultLastGpuReserveMib,
+                                             double firstGpuExtraWeightMib = 0)
+            => LaunchPlan.BuildTensorSplit(devices.Select(d => (d.IsRam, d.UsableMib)).ToList(),
+                                           lastGpuReserveMib, firstGpuExtraWeightMib);
+
+        /// <summary>
+        /// Share of total physical RAM an automatic Host-RAM offload may claim before risking heavy
+        /// OS pagefile thrashing (24 GiB on a 32 GiB machine).
+        /// </summary>
+        public const double AutoHostRamShare = 0.75;
+
+        /// <summary>True when <paramref name="hostMib"/> fits comfortably in physical RAM without swapping.</summary>
+        public static bool FitsInPhysicalRam(double hostMib, double totalPhysicalRamMib)
+            => totalPhysicalRamMib <= 0 || hostMib <= totalPhysicalRamMib * AutoHostRamShare;
+
+        /// <summary>
+        /// Formats explicit per-device GPU split weights (0 for RAM devices), returning null when fewer
+        /// than two GPUs participate.
+        /// </summary>
+        public static string? FormatWeights(IReadOnlyList<EstimatorDevice> devices, IReadOnlyList<double> weights)
+        {
+            if (devices.Count(d => !d.IsRam) < 2 || weights.Count != devices.Count) return null;
+            return string.Join(",", devices.Select((d, i) => d.IsRam ? "0" : Math.Max(1, (long)Math.Round(weights[i])).ToString()));
+        }
+
+        /// <summary>
+        /// Adjusts split weights after an unbalanced probe whose total spare VRAM is non-negative,
+        /// pulling weight off overflowing GPUs and onto GPUs with spare headroom.
+        /// </summary>
+        public static double[] RebalanceWeights(IReadOnlyList<EstimatorDevice> devices, IReadOnlyList<double> weights,
+                                                IReadOnlyDictionary<string, double> spareMib, double minStepMib)
+        {
+            var next = new double[weights.Count];
+            for (var i = 0; i < devices.Count; i++)
+            {
+                if (devices[i].IsRam)
+                {
+                    next[i] = 0;
+                    continue;
+                }
+                var spare = spareMib.GetValueOrDefault(devices[i].Name);
+                var delta = spare < 0 ? -Math.Max(-spare, minStepMib) : spare * 0.75;
+                next[i] = Math.Max(512, weights[i] + delta);
+            }
+            return next;
+        }
+
+        /// <summary>
+        /// Finds the smallest <c>-ncmoe N</c> (and rebalanced <c>-ts</c>) that fits an MoE model on a
+        /// multi-GPU plan at <paramref name="contextSize"/> while keeping Host RAM inside physical RAM.
+        /// Returns null when no valid offload fits within RAM.
+        /// </summary>
+        public static async Task<ExpertOffloadPlan?> FindMinimalExpertOffloadAsync(
+            string fitParamsExe,
+            string modelPath,
+            int contextSize,
+            LaunchPlan plan,
+            IReadOnlyList<EstimatorDevice> devices,
+            LlamaServerConfig llama,
+            uint blockCount,
+            double gpuModelMibAtZero,
+            double baseHostMib,
+            double totalPhysicalRamMib,
+            CancellationToken cancel,
+            double lastGpuReserveMib = LaunchPlan.DefaultLastGpuReserveMib)
+        {
+            if (blockCount < 2 || gpuModelMibAtZero <= 0 || devices.Count(d => !d.IsRam) < 2 || !File.Exists(fitParamsExe))
+            {
+                return null;
+            }
+
+            var perLayerMib = gpuModelMibAtZero / blockCount;
+            if (perLayerMib <= 0) return null;
+
+            var maxLayers = (int)blockCount - 1;
+            if (totalPhysicalRamMib > 0)
+            {
+                var ramBudget = totalPhysicalRamMib * AutoHostRamShare;
+                var extraRam = ramBudget - baseHostMib;
+                if (extraRam < perLayerMib) return null;
+                maxLayers = Math.Min(maxLayers, Math.Max(1, (int)Math.Floor(extraRam / perLayerMib)));
+            }
+
+            async Task<ExpertOffloadPlan?> TryLayersAsync(int layers)
+            {
+                var firstGpuIndex = -1;
+                var lastGpuIndex = -1;
+                for (var i = 0; i < devices.Count; i++)
+                {
+                    if (!devices[i].IsRam)
+                    {
+                        if (firstGpuIndex < 0) firstGpuIndex = i;
+                        lastGpuIndex = i;
+                    }
+                }
+
+                var weights = new double[devices.Count];
+                for (var i = 0; i < devices.Count; i++)
+                {
+                    if (devices[i].IsRam) continue;
+                    var w = devices[i].UsableMib;
+                    if (i == firstGpuIndex) w += layers * perLayerMib;
+                    if (i == lastGpuIndex && lastGpuReserveMib > 0 && w > 512) w = Math.Max(512, w - lastGpuReserveMib);
+                    weights[i] = Math.Max(1, w);
+                }
+
+                for (var attempt = 0; attempt < 3; attempt++)
+                {
+                    var ts = FormatWeights(devices, weights);
+                    var args = plan.BuildProbeArguments(modelPath, contextSize, ts, expertsInRam: false, localExpertLayers: layers);
+                    var probe = await RunProbeAsync(fitParamsExe, args, llama, plan.CudaVisibleDevices, cancel);
+                    if (probe == null || !FitsInPhysicalRam(probe.HostMib, totalPhysicalRamMib)) return null;
+
+                    var check = Compare(devices, probe.GpuTotals, contextSize, probe.HostMib, probe.GpuModelMib);
+                    if (check.Fits) return new ExpertOffloadPlan(layers, ts, check);
+
+                    // If total VRAM across all cards is negative, rebalancing cannot make this layer count fit.
+                    if (check.SpareMib.Values.Sum() < 0) return null;
+
+                    weights = RebalanceWeights(devices, weights, check.SpareMib, minStepMib: perLayerMib * 0.65);
+                }
+
+                return null;
+            }
+
+            int lo = 1, hi = maxLayers;
+            ExpertOffloadPlan? best = null;
+            while (lo <= hi)
+            {
+                var mid = lo + (hi - lo) / 2;
+                var candidate = await TryLayersAsync(mid);
+                if (candidate != null)
+                {
+                    best = candidate;
+                    hi = mid - 1;
+                }
+                else
+                {
+                    lo = mid + 1;
+                }
+            }
+
+            return best;
+        }
 
         /// <summary>
         /// Trims 5% off linear extrapolation above 65,536 tokens so minor desktop VRAM jitter or
@@ -160,6 +312,8 @@ namespace DualLlmPortal
                 MaxContext = Math.Max(65536, (int)(estimate.MaxContext * 0.95)),
                 LimitingDevice = estimate.LimitingDevice,
                 KibPerToken = estimate.KibPerToken,
+                HostMib = estimate.HostMib,
+                GpuModelMib = estimate.GpuModelMib,
             };
         }
 
@@ -206,7 +360,15 @@ namespace DualLlmPortal
                 return new ContextEstimate { Error = "llama-fit-params did not report any device memory" };
             }
 
-            return Solve(devices, low, high);
+            var solved = Solve(devices, low.GpuTotals, high.GpuTotals);
+            return new ContextEstimate
+            {
+                MaxContext = solved.MaxContext,
+                LimitingDevice = solved.LimitingDevice,
+                KibPerToken = solved.KibPerToken,
+                HostMib = Math.Max(low.HostMib, high.HostMib),
+                GpuModelMib = low.GpuModelMib,
+            };
         }
 
         /// <summary>
@@ -288,8 +450,8 @@ namespace DualLlmPortal
             }
 
             var arguments = plan.BuildProbeArguments(modelPath, contextSize, TensorSplitFor(devices, lastGpuReserveMib), expertsInRam);
-            var used = await RunProbeAsync(fitParamsExe, arguments, llama, plan.CudaVisibleDevices, cancel);
-            return used == null ? FitCheck.Unknown : Compare(devices, used, contextSize);
+            var probe = await RunProbeAsync(fitParamsExe, arguments, llama, plan.CudaVisibleDevices, cancel);
+            return probe == null ? FitCheck.Unknown : Compare(devices, probe.GpuTotals, contextSize, probe.HostMib, probe.GpuModelMib);
         }
 
         /// <summary>
@@ -298,14 +460,15 @@ namespace DualLlmPortal
         /// on a guess could turn a launch that worked into one that runs out of memory.
         /// </summary>
         public static FitCheck Compare(IReadOnlyList<EstimatorDevice> devices,
-                                       IReadOnlyDictionary<string, double> usedMib, int contextSize)
+                                       IReadOnlyDictionary<string, double> usedMib, int contextSize,
+                                       double hostMib = 0, double gpuModelMib = 0)
         {
             var spare = devices.Where(d => !d.IsRam).ToDictionary(
                 d => d.Name,
                 d => d.FreeMib < 0
                     ? double.NegativeInfinity
                     : d.UsableMib - d.ReservedMibPerToken * contextSize - usedMib.GetValueOrDefault(d.Name));
-            return new FitCheck(spare.Count > 0 && spare.Values.All(mib => mib >= 0), spare);
+            return new FitCheck(spare.Count > 0 && spare.Values.All(mib => mib >= 0), spare, hostMib, gpuModelMib);
         }
 
         /// <summary>
@@ -339,11 +502,13 @@ namespace DualLlmPortal
             return rounded >= OptimizationDefaults.MoeCacheMinimumMib ? rounded : null;
         }
 
+        private sealed record ProbeResult(Dictionary<string, double> GpuTotals, double GpuModelMib, double HostMib);
+
         /// <summary>
-        /// One -fitp run. Returns MiB per device summed over (model, context, compute), or null if
-        /// the tool produced nothing usable.
+        /// One -fitp run. Returns MiB per GPU device summed over (model, context, compute), total GPU model
+        /// weights, and Host RAM usage, or null if the tool produced nothing usable.
         /// </summary>
-        private static async Task<Dictionary<string, double>?> RunProbeAsync(
+        private static async Task<ProbeResult?> RunProbeAsync(
             string fitParamsExe,
             string arguments,
             LlamaServerConfig llama,
@@ -398,26 +563,35 @@ namespace DualLlmPortal
             string text;
             lock (stdout) { text = stdout.ToString(); }
 
-            // "CUDA0 4812 186 501" -- device, model, context, compute. The trailing "Host" line is the
-            // CPU device and is not a VRAM constraint.
+            // "CUDA0 4812 186 501" -- device, model, context, compute. "Host" is tracked separately so
+            // automatic offloads never exceed physical RAM and thrash the pagefile.
             var totals = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+            var gpuModelMib = 0.0;
+            var hostMib = 0.0;
             foreach (var line in text.Split('\n'))
             {
                 var m = FitLineRegex.Match(line.TrimEnd('\r'));
-                if (!m.Success || m.Groups[1].Value.Equals("Host", StringComparison.OrdinalIgnoreCase))
+                if (!m.Success)
                 {
                     continue;
                 }
 
-                var sum = 0.0;
-                for (var g = 2; g <= 4; g++)
+                var modelMib = double.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture);
+                var sum = modelMib
+                        + double.Parse(m.Groups[3].Value, CultureInfo.InvariantCulture)
+                        + double.Parse(m.Groups[4].Value, CultureInfo.InvariantCulture);
+
+                if (m.Groups[1].Value.Equals("Host", StringComparison.OrdinalIgnoreCase))
                 {
-                    sum += double.Parse(m.Groups[g].Value, CultureInfo.InvariantCulture);
+                    hostMib += sum;
+                    continue;
                 }
+
+                gpuModelMib += modelMib;
                 totals[m.Groups[1].Value] = sum;
             }
 
-            return totals.Count > 0 ? totals : null;
+            return totals.Count > 0 ? new ProbeResult(totals, gpuModelMib, hostMib) : null;
         }
     }
 }

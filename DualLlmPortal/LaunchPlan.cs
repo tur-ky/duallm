@@ -233,7 +233,7 @@ public sealed class LaunchPlan
         }
     }
 
-    private bool PlacesExpertsByHand => Selected.Any(d => d.IsRam && _selection.LayersFor(d.Id) > 0);
+    internal bool PlacesExpertsByHand => Selected.Any(d => d.IsRam && _selection.LayersFor(d.Id) > 0);
 
     /// <summary>
     /// True when a mixture-of-experts model that does not fit in VRAM should keep its experts in this PC's
@@ -251,16 +251,16 @@ public sealed class LaunchPlan
     }
 
     /// <summary>
-    /// The arguments that keep expert tensors in this PC's RAM. The user's own layer count wins; without
-    /// one the cache takes the experts of every layer.
+    /// The arguments that keep expert tensors in this PC's RAM. The user's own layer count wins; then an
+    /// automatically chosen layer count for multi-GPU MoE balancing; without either, the cache takes all experts.
     /// </summary>
-    private string LocalExpertArguments(bool withMoeCache)
+    private string LocalExpertArguments(bool withMoeCache, int autoLocalExpertLayers = 0)
     {
         // -ncmoe moves just the expert tensors of the first N layers to this PC's RAM, rather than
         // whole layers the way a lower -ngl would. An offloaded layer reads all of its experts per
         // token; an offloaded expert set is read only as far as the router activates, so for MoE
         // models this trades a lot of VRAM for far less bandwidth.
-        var layers = LocalExpertLayers;
+        var layers = LocalExpertLayers > 0 ? LocalExpertLayers : Math.Max(0, autoLocalExpertLayers);
         return layers > 0 ? $" -ncmoe {layers}" : withMoeCache ? " -cmoe" : "";
     }
 
@@ -347,11 +347,13 @@ public sealed class LaunchPlan
     /// Computes a llama.cpp <c>-ts</c> split proportional to each GPU's usable memory (<paramref name="usableMib"/>),
     /// discounting the last GPU by <paramref name="lastGpuReserveMib"/> so the output projection and logits
     /// compute buffer (<c>dev_output</c>, which llama.cpp places on the final GPU while keeping
-    /// <c>token_embd</c> on the CPU) do not crowd it, and reserving 0 for RAM devices. Returns null when
-    /// fewer than two GPUs are selected or any GPU lacks a reading.
+    /// <c>token_embd</c> on the CPU) do not crowd it, optionally boosting the first GPU by
+    /// <paramref name="firstGpuExtraWeightMib"/> when <c>-ncmoe</c> frees expert weights from its first layers,
+    /// and reserving 0 for RAM devices. Returns null when fewer than two GPUs are selected or any GPU lacks a reading.
     /// </summary>
     public static string? BuildTensorSplit(IReadOnlyList<(bool IsRam, double UsableMib)> devices,
-                                           double lastGpuReserveMib = DefaultLastGpuReserveMib)
+                                           double lastGpuReserveMib = DefaultLastGpuReserveMib,
+                                           double firstGpuExtraWeightMib = 0)
     {
         if (devices.Count(d => !d.IsRam) < 2)
         {
@@ -362,21 +364,27 @@ public sealed class LaunchPlan
             return null;
         }
 
+        var firstGpuIndex = -1;
         var lastGpuIndex = -1;
-        for (var i = devices.Count - 1; i >= 0; i--)
+        for (var i = 0; i < devices.Count; i++)
         {
             if (!devices[i].IsRam)
             {
+                if (firstGpuIndex < 0) firstGpuIndex = i;
                 lastGpuIndex = i;
-                break;
             }
         }
 
+        var boost = Math.Max(0, firstGpuExtraWeightMib);
         var reserve = Math.Max(0, lastGpuReserveMib);
         return string.Join(",", devices.Select((d, index) =>
         {
             if (d.IsRam) return "0";
             var weight = d.UsableMib;
+            if (index == firstGpuIndex && boost > 0)
+            {
+                weight += boost;
+            }
             if (index == lastGpuIndex && reserve > 0 && weight > 512)
             {
                 weight = Math.Max(512, weight - reserve);
@@ -388,10 +396,11 @@ public sealed class LaunchPlan
     /// <summary>The llama-server command line, in the order llama.cpp needs it.</summary>
     /// <param name="specTypes">The --spec-type value from <see cref="Speculation.Resolve"/>.</param>
     /// <param name="moeCacheMib">Size of the expert cache, or null to run without one.</param>
+    /// <param name="autoLocalExpertLayers">Minimal <c>-ncmoe</c> layers chosen automatically when multi-GPU VRAM is tight.</param>
     public string BuildArguments(string modelPath, int contextSize, bool jinja, string? mmprojPath = null,
                                  string? draftPath = null, string? modelArchitecture = null,
                                  string? tensorSplit = null, string? specTypes = null, int? moeCacheMib = null,
-                                 bool isAssistantDraft = false)
+                                 bool isAssistantDraft = false, int autoLocalExpertLayers = 0)
     {
         var llama = _config.LlamaServer;
 
@@ -424,7 +433,7 @@ public sealed class LaunchPlan
             args.Append($" -ts {tensorSplit.Trim()}");
         }
 
-        args.Append(LocalExpertArguments(withMoeCache: moeCacheMib != null));
+        args.Append(LocalExpertArguments(withMoeCache: moeCacheMib != null, autoLocalExpertLayers: autoLocalExpertLayers));
         if (moeCacheMib != null)
         {
             args.Append($" --moe-cache-mib {moeCacheMib} --moe-cache-cpu-share ");
@@ -499,7 +508,9 @@ public sealed class LaunchPlan
     /// fits in VRAM. The tool knows none of llama-server's own options and exits when it meets one.
     /// </summary>
     /// <param name="expertsInRam">Measure with the experts in RAM, to find what an expert cache could use.</param>
-    public string BuildProbeArguments(string modelPath, int contextSize, string? tensorSplit = null, bool expertsInRam = false)
+    /// <param name="localExpertLayers">Optional <c>-ncmoe N</c> layer count to measure partial expert offload.</param>
+    public string BuildProbeArguments(string modelPath, int contextSize, string? tensorSplit = null,
+                                      bool expertsInRam = false, int localExpertLayers = 0)
     {
         var args = new StringBuilder();
         args.Append($"-m \"{modelPath}\" -c {contextSize} -ngl 999 -fa on {Optimizations.MemoryArguments} -fitp on");
@@ -508,9 +519,9 @@ public sealed class LaunchPlan
         {
             args.Append($" -ts {tensorSplit.Trim()}");
         }
-        if (expertsInRam)
+        if (expertsInRam || localExpertLayers > 0)
         {
-            args.Append(LocalExpertArguments(withMoeCache: true));
+            args.Append(LocalExpertArguments(withMoeCache: expertsInRam, autoLocalExpertLayers: localExpertLayers));
         }
         return args.ToString();
     }

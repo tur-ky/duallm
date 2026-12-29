@@ -1114,6 +1114,7 @@ namespace DualLlmPortal
             // Smallest first. Each step starts only the workers it needs, so a model that fits this PC's
             // own GPUs never waits for - or depends on - another machine.
             var full = plan;
+            var totalRamMib = TotalPhysicalRamMib();
             int? moeCacheMib = null;
             foreach (var smaller in full.SmallerPlans())
             {
@@ -1128,10 +1129,12 @@ namespace DualLlmPortal
                 }
 
                 // Decided before any remote worker starts, so this route works with the other machine off.
+                // Skip local -cmoe when the full Host working set would exceed physical RAM and thrash disk.
                 if (smaller.Optimizations.PreferLocalMoeCache && !smaller.AnyRemote && smaller.WantsMoeCache(extras.Model))
                 {
                     var (spare, split) = await CheckFitAsync(smaller, extras, modelPath, contextSize, expertsInRam: true, cancel);
-                    if (ContextEstimator.SizeMoeCache(spare, split) is int cache and >= OptimizationDefaults.PreferredLocalMoeCacheMib)
+                    if (ContextEstimator.FitsInPhysicalRam(spare.HostMib, totalRamMib) &&
+                        ContextEstimator.SizeMoeCache(spare, split) is int cache and >= OptimizationDefaults.PreferredLocalMoeCacheMib)
                     {
                         plan = smaller;
                         moeCacheMib = cache;
@@ -1165,21 +1168,48 @@ namespace DualLlmPortal
             // Re-resolve speculation & draft attachment for the final placement and MoE-cache choice.
             var execExtras = extras.ForLaunch(plan, moeCacheMib);
 
+            int autoExpertLayers = 0;
             string? tensorSplit = null;
             if (plan.Devices.Count(d => !d.Config.IsRam) > 1)
             {
                 var devices = execExtras.DevicesOf(plan, usesMoeCache: moeCacheMib != null);
                 await PopulateFreeVramAsync(plan, devices);
                 cancel.ThrowIfCancellationRequested();
-                tensorSplit = ContextEstimator.TensorSplitFor(devices, execExtras.LastGpuSplitReserveMib);
+
+                // When an MoE model overflows pure multi-GPU VRAM at the requested context, move only
+                // the minimal number of leading expert layers to this PC's RAM (-ncmoe N) and rebalance
+                // -ts so the rest of the model stays in VRAM across every GPU.
+                if (plan.AnyLocalGpu && plan.AnyRemote && !plan.UsesLocalRam && !plan.PlacesExpertsByHand &&
+                    plan.Optimizations.Enabled && moeCacheMib == null && extras.Model is { IsMoe: true, BlockCount: >= 2 })
+                {
+                    var pureCheck = await ContextEstimator.CheckAsync(
+                        FitParamsExecutable, modelPath, contextSize, plan, devices, _config.LlamaServer,
+                        expertsInRam: false, cancel, lastGpuReserveMib: execExtras.LastGpuSplitReserveMib);
+                    if (!pureCheck.Fits && pureCheck.GpuModelMib > 0)
+                    {
+                        status("Balancing MoE expert layers across GPUs and RAM...");
+                        var offload = await ContextEstimator.FindMinimalExpertOffloadAsync(
+                            FitParamsExecutable, modelPath, contextSize, plan, devices, _config.LlamaServer,
+                            extras.Model.BlockCount, pureCheck.GpuModelMib, pureCheck.HostMib, totalRamMib, cancel,
+                            lastGpuReserveMib: execExtras.LastGpuSplitReserveMib);
+                        if (offload != null)
+                        {
+                            autoExpertLayers = offload.Layers;
+                            tensorSplit = offload.TensorSplit;
+                            status($"Keeping {extras.Model.BlockCount - autoExpertLayers} of {extras.Model.BlockCount} layers in VRAM ({autoExpertLayers} expert layers in RAM).");
+                        }
+                    }
+                }
+
+                tensorSplit ??= ContextEstimator.TensorSplitFor(devices, execExtras.LastGpuSplitReserveMib);
             }
 
-            var report = LaunchReport.For(_config, plan, execExtras, moeCacheMib);
+            var report = LaunchReport.For(_config, plan, execExtras, moeCacheMib, autoExpertLayers);
 
             status("Starting local llama-server...");
             cancel.ThrowIfCancellationRequested();
             _workers.MarkServingModel(plan.Workers);
-            StartLocalServer(plan, execExtras, report, modelPath, contextSize, jinja, tensorSplit, moeCacheMib);
+            StartLocalServer(plan, execExtras, report, modelPath, contextSize, jinja, tensorSplit, moeCacheMib, autoExpertLayers);
 
             status("Waiting for the model to load...");
             // Any remote device means the weights cross the network, so the long budget applies.
@@ -1397,8 +1427,12 @@ namespace DualLlmPortal
         // Local llama-server
         // =====================================================================================
 
+        private static double TotalPhysicalRamMib()
+            => GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / (1024.0 * 1024.0);
+
         private void StartLocalServer(LaunchPlan plan, LaunchExtras extras, LaunchReport report, string modelPath,
-                                      int contextSize, bool jinja, string? tensorSplit, int? moeCacheMib)
+                                      int contextSize, bool jinja, string? tensorSplit, int? moeCacheMib,
+                                      int autoLocalExpertLayers = 0)
         {
             var executable = LocalServerExecutable;
             if (!File.Exists(executable))
@@ -1421,7 +1455,8 @@ namespace DualLlmPortal
 
             var args = plan.BuildArguments(modelPath, contextSize, jinja, extras.MmprojPath, extras.DraftPath,
                                            extras.Model?.Architecture, tensorSplit, extras.SpecTypes, moeCacheMib,
-                                           isAssistantDraft: Speculation.IsAssistantDraft(extras.Draft));
+                                           isAssistantDraft: Speculation.IsAssistantDraft(extras.Draft),
+                                           autoLocalExpertLayers: autoLocalExpertLayers);
             startInfo.Arguments = args;
 
             lock (_localServerLog)
@@ -2048,9 +2083,11 @@ __UPSERTS__
             // With AutoPruneDevices on, measure local GPU(s) first before starting remote RPC workers:
             // if a small model fits locally with at least 65,536 tokens (or its full training context when
             // smaller), size the launch to the local GPU(s) so it never crosses the LAN for unused context.
+            var totalRamMib = TotalPhysicalRamMib();
             ContextEstimate? estimate = null;
             ContextEstimate? localCachedFallback = null;
             LaunchPlan? localCachedPlan = null;
+            bool localCachedFitsRam = false;
             if (optimizations.AutoPruneDevices && plan.AnyLocalGpu && plan.AnyRemote && !plan.UsesLocalRam)
             {
                 var localPlan = plan.RestrictTo(plan.Selected.Where(d => d.IsLocal && d.IsGpu).Select(d => d.Id));
@@ -2079,15 +2116,17 @@ __UPSERTS__
                     var cachedEst = await ContextEstimator.EstimateAsync(
                         FitParamsExecutable, model.Path, localPlan, cachedDevices, _config.LlamaServer,
                         CancellationToken.None, expertsInRam: true, lastGpuReserveMib: extras.LastGpuSplitReserveMib);
-                    if (cachedEst.Error == null && cachedEst.MaxContext >= minLocalContext)
+                    var fitsRam = ContextEstimator.FitsInPhysicalRam(cachedEst.HostMib, totalRamMib);
+                    if (cachedEst.Error == null && cachedEst.MaxContext >= minLocalContext && fitsRam)
                     {
                         plan = localPlan;
                         estimate = ContextEstimator.ApplyHighContextCushion(cachedEst);
                     }
                     else if (cachedEst.Error == null && cachedEst.MaxContext >= MinContextSize)
                     {
-                        localCachedFallback = cachedEst;
+                        localCachedFallback = ContextEstimator.ApplyHighContextCushion(cachedEst);
                         localCachedPlan = localPlan;
+                        localCachedFitsRam = fitsRam;
                     }
                 }
             }
@@ -2129,6 +2168,39 @@ __UPSERTS__
                         lastGpuReserveMib: extras.LastGpuSplitReserveMib);
                     estimate = ContextEstimator.ApplyHighContextCushion(estimate);
 
+                    // Multi-GPU MoE that overflows pure VRAM (or only fits under 64K): find the largest
+                    // practical context (up to 256K) achievable by offloading minimal leading expert layers
+                    // (-ncmoe N) into Host RAM while keeping Host RAM comfortably within physical RAM.
+                    // Models that already fit >= 64K in pure multi-GPU VRAM stay 100% in VRAM.
+                    var autoOffloadCap = trainingContext > 0 ? Math.Min(262_144, (int)trainingContext) : 262_144;
+                    var minPureMultiGpuContext = Math.Min(65_536, autoOffloadCap);
+                    if (estimate.Error == null && estimate.MaxContext < minPureMultiGpuContext &&
+                        plan.AnyLocalGpu && plan.AnyRemote && !plan.UsesLocalRam && !plan.PlacesExpertsByHand &&
+                        optimizations.Enabled && metadata is { IsMoe: true, BlockCount: >= 2 } && estimate.GpuModelMib > 0)
+                    {
+                        int[] targets = { 262_144, 196_608, 131_072, 98_304, 65_536, 49_152, 32_768 };
+                        foreach (var target in targets)
+                        {
+                            if (target > autoOffloadCap || target <= estimate.MaxContext) continue;
+                            var offload = await ContextEstimator.FindMinimalExpertOffloadAsync(
+                                FitParamsExecutable, model.Path, target, plan, estimateDevices, _config.LlamaServer,
+                                metadata.BlockCount, estimate.GpuModelMib, estimate.HostMib, totalRamMib,
+                                CancellationToken.None, lastGpuReserveMib: extras.LastGpuSplitReserveMib);
+                            if (offload != null)
+                            {
+                                estimate = new ContextEstimate
+                                {
+                                    MaxContext = target,
+                                    LimitingDevice = estimate.LimitingDevice,
+                                    KibPerToken = estimate.KibPerToken,
+                                    HostMib = offload.Check.HostMib,
+                                    GpuModelMib = offload.Check.GpuModelMib,
+                                };
+                                break;
+                            }
+                        }
+                    }
+
                     // Local-only GPU runs automatically fall back to dynamic MoE expert caching in BringUpAsync
                     // when an MoE overflows local VRAM, so size that path here instead of reporting 0 tokens.
                     if (estimate.Error == null && estimate.MaxContext < MinContextSize &&
@@ -2148,7 +2220,10 @@ __UPSERTS__
                             estimate = ContextEstimator.ApplyHighContextCushion(cachedEst);
                         }
                     }
-                    else if (ContextEstimator.ShouldKeepLocalMoeFallback(estimate, localCachedFallback))
+                    else if (localCachedFallback != null &&
+                             (localCachedFitsRam
+                                 ? ContextEstimator.ShouldKeepLocalMoeFallback(estimate, localCachedFallback)
+                                 : estimate.Error != null || estimate.MaxContext < MinContextSize))
                     {
                         plan = localCachedPlan!;
                         estimate = localCachedFallback!;
