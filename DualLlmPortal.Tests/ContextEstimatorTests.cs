@@ -133,4 +133,27 @@ public class ContextEstimatorTests
         Assert.True(optExtras.LastGpuSplitReserveMib > rawExtras.LastGpuSplitReserveMib);
         Assert.True(optExtras.LastGpuSplitReserveMib > 1000);
     }
+
+    [Fact]
+    public void Local_moe_cache_fallback_is_kept_when_multi_gpu_fit_is_smaller_or_fails()
+    {
+        var localCached = new ContextEstimate { MaxContext = 58000, LimitingDevice = "RTX 5070", KibPerToken = 10.8 };
+        var tinyMultiGpu = new ContextEstimate { MaxContext = 7424, LimitingDevice = "RTX 5070", KibPerToken = 12.8 };
+        var largerMultiGpu = new ContextEstimate { MaxContext = 98304, LimitingDevice = "RTX 3070", KibPerToken = 12.8 };
+        var failedMultiGpu = new ContextEstimate { Error = "worker failed" };
+
+        Assert.True(ContextEstimator.ShouldKeepLocalMoeFallback(tinyMultiGpu, localCached));
+        Assert.True(ContextEstimator.ShouldKeepLocalMoeFallback(failedMultiGpu, localCached));
+        Assert.True(ContextEstimator.ShouldKeepLocalMoeFallback(null, localCached));
+        Assert.False(ContextEstimator.ShouldKeepLocalMoeFallback(largerMultiGpu, localCached));
+        Assert.False(ContextEstimator.ShouldKeepLocalMoeFallback(tinyMultiGpu, null));
+    }
+
+    [Fact]
+    public void High_context_cushion_trims_extrapolation_above_64k_without_dropping_below_it()
+    {
+        Assert.Equal(32768, ContextEstimator.ApplyHighContextCushion(new ContextEstimate { MaxContext = 32768 }).MaxContext);
+        Assert.Equal(65536, ContextEstimator.ApplyHighContextCushion(new ContextEstimate { MaxContext = 66000 }).MaxContext);
+        Assert.Equal(95000, ContextEstimator.ApplyHighContextCushion(new ContextEstimate { MaxContext = 100000 }).MaxContext);
+    }
 }

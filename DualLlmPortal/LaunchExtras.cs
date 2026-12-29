@@ -111,9 +111,10 @@ public sealed class LaunchExtras
 
     /// <summary>
     /// The plan's devices as the estimator wants them, with everything above reserved. Free memory is
-    /// still to be filled in.
+    /// still to be filled in. When <paramref name="usesMoeCache"/> is true, speculation is resolved
+    /// with an active MoE cache so suppressed MTP heads and drafts do not consume phantom VRAM.
     /// </summary>
-    public List<EstimatorDevice> DevicesOf(LaunchPlan plan)
+    public List<EstimatorDevice> DevicesOf(LaunchPlan plan, bool usesMoeCache = false)
     {
         var devices = plan.Devices.Select(planned => new EstimatorDevice
         {
@@ -128,7 +129,7 @@ public sealed class LaunchExtras
 
         firstGpu.ReservedMib += _mmprojMib;
 
-        var effective = ForLaunch(plan, moeCacheMib: null);
+        var effective = ForLaunch(plan, moeCacheMib: usesMoeCache ? OptimizationDefaults.MoeCacheMinimumMib : null);
 
         if (effective.DraftPath != null && plan.DraftDeviceName != "none")
         {
