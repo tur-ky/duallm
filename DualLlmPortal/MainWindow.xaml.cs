@@ -1168,7 +1168,7 @@ namespace DualLlmPortal
             string? tensorSplit = null;
             if (plan.Devices.Count(d => !d.Config.IsRam) > 1)
             {
-                var devices = execExtras.DevicesOf(plan);
+                var devices = execExtras.DevicesOf(plan, usesMoeCache: moeCacheMib != null);
                 await PopulateFreeVramAsync(plan, devices);
                 cancel.ThrowIfCancellationRequested();
                 tensorSplit = ContextEstimator.TensorSplitFor(devices, execExtras.LastGpuSplitReserveMib);
@@ -1242,7 +1242,7 @@ namespace DualLlmPortal
         private async Task<(FitCheck Check, string? TensorSplit)> CheckFitAsync(
             LaunchPlan plan, LaunchExtras extras, string modelPath, int contextSize, bool expertsInRam, CancellationToken cancel)
         {
-            var devices = extras.DevicesOf(plan);
+            var devices = extras.DevicesOf(plan, usesMoeCache: expertsInRam);
             await PopulateFreeVramAsync(plan, devices);
             cancel.ThrowIfCancellationRequested();
             var check = await ContextEstimator.CheckAsync(
@@ -2049,6 +2049,8 @@ __UPSERTS__
             // if a small model fits locally with at least 65,536 tokens (or its full training context when
             // smaller), size the launch to the local GPU(s) so it never crosses the LAN for unused context.
             ContextEstimate? estimate = null;
+            ContextEstimate? localCachedFallback = null;
+            LaunchPlan? localCachedPlan = null;
             if (optimizations.AutoPruneDevices && plan.AnyLocalGpu && plan.AnyRemote && !plan.UsesLocalRam)
             {
                 var localPlan = plan.RestrictTo(plan.Selected.Where(d => d.IsLocal && d.IsGpu).Select(d => d.Id));
@@ -2060,32 +2062,32 @@ __UPSERTS__
                 var minLocalContext = trainingContext > 0 ? Math.Min(65536, (int)trainingContext) : 65536;
                 if (localEst.Error == null && localEst.MaxContext >= minLocalContext)
                 {
-                    // Trim 5% off linear extrapolation above 65k so minor desktop VRAM jitter or nonlinear
-                    // compute-buffer growth never pushes the subsequent launch back onto remote RPC GPUs.
-                    var safeMax = localEst.MaxContext > 65536
-                        ? Math.Max(65536, (int)(localEst.MaxContext * 0.95))
-                        : localEst.MaxContext;
                     plan = localPlan;
-                    estimate = new ContextEstimate
-                    {
-                        MaxContext = safeMax,
-                        LimitingDevice = localEst.LimitingDevice,
-                        KibPerToken = localEst.KibPerToken,
-                    };
+                    estimate = ContextEstimator.ApplyHighContextCushion(localEst);
                 }
                 else if (optimizations.PreferLocalMoeCache && localPlan.WantsMoeCache(metadata))
                 {
-                    // The launch will run this on the local GPUs with an expert cache, so size the context for
-                    // that. The extra 512 MiB keeps the launch above its own minimum if the desktop takes some
-                    // VRAM in between.
-                    ContextEstimator.ReserveMoeCache(localDevices, OptimizationDefaults.PreferredLocalMoeCacheMib + 512);
+                    // The launch will run this on the local GPUs with an expert cache, so resolve extras
+                    // with MoE cache active (suppressing MTP reservations) and keep 512 MiB extra cushion
+                    // above the minimum cache size in case desktop VRAM grows before launch.
+                    var cachedDevices = extras.DevicesOf(localPlan, usesMoeCache: true);
+                    for (var i = 0; i < cachedDevices.Count && i < localDevices.Count; i++)
+                    {
+                        cachedDevices[i].FreeMib = localDevices[i].FreeMib;
+                    }
+                    ContextEstimator.ReserveMoeCache(cachedDevices, OptimizationDefaults.PreferredLocalMoeCacheMib + 512);
                     var cachedEst = await ContextEstimator.EstimateAsync(
-                        FitParamsExecutable, model.Path, localPlan, localDevices, _config.LlamaServer,
+                        FitParamsExecutable, model.Path, localPlan, cachedDevices, _config.LlamaServer,
                         CancellationToken.None, expertsInRam: true, lastGpuReserveMib: extras.LastGpuSplitReserveMib);
                     if (cachedEst.Error == null && cachedEst.MaxContext >= minLocalContext)
                     {
                         plan = localPlan;
-                        estimate = cachedEst;
+                        estimate = ContextEstimator.ApplyHighContextCushion(cachedEst);
+                    }
+                    else if (cachedEst.Error == null && cachedEst.MaxContext >= MinContextSize)
+                    {
+                        localCachedFallback = cachedEst;
+                        localCachedPlan = localPlan;
                     }
                 }
             }
@@ -2096,31 +2098,61 @@ __UPSERTS__
                 // that follows rather than a different arrangement of the same cards.
                 var estimateDevices = extras.DevicesOf(plan);
 
+                string? workerError = null;
                 try
                 {
                     await StartWorkersForMeasuringAsync(plan);
                 }
                 catch (Exception ex)
                 {
-                    return (503, ApiErrorJson(
-                        $"could not start a remote worker to measure its devices: {ex.Message.Split('.')[0]}"));
+                    workerError = $"could not start a remote worker to measure its devices: {ex.Message.Split('.')[0]}";
                 }
 
-                await PopulateFreeVramAsync(plan, estimateDevices);
-
-                estimate = await ContextEstimator.EstimateAsync(
-                    FitParamsExecutable, model.Path, plan, estimateDevices, _config.LlamaServer, CancellationToken.None,
-                    lastGpuReserveMib: extras.LastGpuSplitReserveMib);
-                if (estimate.Error == null && estimate.MaxContext > 65536)
+                if (workerError != null)
                 {
-                    // Same 5% cushion used for local-only fits above 65k: protects remote cards from
-                    // nonlinear compute growth and CUDA/cuBLAS context overhead beyond the 65k probe.
-                    estimate = new ContextEstimate
+                    if (ContextEstimator.ShouldKeepLocalMoeFallback(null, localCachedFallback))
                     {
-                        MaxContext = Math.Max(65536, (int)(estimate.MaxContext * 0.95)),
-                        LimitingDevice = estimate.LimitingDevice,
-                        KibPerToken = estimate.KibPerToken,
-                    };
+                        plan = localCachedPlan!;
+                        estimate = localCachedFallback!;
+                    }
+                    else
+                    {
+                        return (503, ApiErrorJson(workerError));
+                    }
+                }
+                else
+                {
+                    await PopulateFreeVramAsync(plan, estimateDevices);
+
+                    estimate = await ContextEstimator.EstimateAsync(
+                        FitParamsExecutable, model.Path, plan, estimateDevices, _config.LlamaServer, CancellationToken.None,
+                        lastGpuReserveMib: extras.LastGpuSplitReserveMib);
+                    estimate = ContextEstimator.ApplyHighContextCushion(estimate);
+
+                    // Local-only GPU runs automatically fall back to dynamic MoE expert caching in BringUpAsync
+                    // when an MoE overflows local VRAM, so size that path here instead of reporting 0 tokens.
+                    if (estimate.Error == null && estimate.MaxContext < MinContextSize &&
+                        !plan.AnyRemote && !plan.UsesLocalRam && plan.WantsMoeCache(metadata))
+                    {
+                        var cachedDevices = extras.DevicesOf(plan, usesMoeCache: true);
+                        for (var i = 0; i < cachedDevices.Count && i < estimateDevices.Count; i++)
+                        {
+                            cachedDevices[i].FreeMib = estimateDevices[i].FreeMib;
+                        }
+                        ContextEstimator.ReserveMoeCache(cachedDevices, OptimizationDefaults.MoeCacheMinimumMib + 512);
+                        var cachedEst = await ContextEstimator.EstimateAsync(
+                            FitParamsExecutable, model.Path, plan, cachedDevices, _config.LlamaServer,
+                            CancellationToken.None, expertsInRam: true, lastGpuReserveMib: extras.LastGpuSplitReserveMib);
+                        if (cachedEst.Error == null && cachedEst.MaxContext >= MinContextSize)
+                        {
+                            estimate = ContextEstimator.ApplyHighContextCushion(cachedEst);
+                        }
+                    }
+                    else if (ContextEstimator.ShouldKeepLocalMoeFallback(estimate, localCachedFallback))
+                    {
+                        plan = localCachedPlan!;
+                        estimate = localCachedFallback!;
+                    }
                 }
             }
 

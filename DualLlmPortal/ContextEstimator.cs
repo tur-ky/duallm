@@ -149,6 +149,29 @@ namespace DualLlmPortal
             => LaunchPlan.BuildTensorSplit(devices.Select(d => (d.IsRam, d.UsableMib)).ToList(), lastGpuReserveMib);
 
         /// <summary>
+        /// Trims 5% off linear extrapolation above 65,536 tokens so minor desktop VRAM jitter or
+        /// nonlinear compute-buffer growth does not push a launch over budget.
+        /// </summary>
+        public static ContextEstimate ApplyHighContextCushion(ContextEstimate estimate)
+        {
+            if (estimate.Error != null || estimate.MaxContext <= 65536) return estimate;
+            return new ContextEstimate
+            {
+                MaxContext = Math.Max(65536, (int)(estimate.MaxContext * 0.95)),
+                LimitingDevice = estimate.LimitingDevice,
+                KibPerToken = estimate.KibPerToken,
+            };
+        }
+
+        /// <summary>
+        /// True when a working local MoE-cache estimate should be kept over a multi-GPU fallback
+        /// that either failed or produced a smaller context window.
+        /// </summary>
+        public static bool ShouldKeepLocalMoeFallback(ContextEstimate? fullEstimate, ContextEstimate? localCachedFallback)
+            => localCachedFallback is { Error: null, MaxContext: > 0 } &&
+               (fullEstimate == null || fullEstimate.Error != null || fullEstimate.MaxContext < localCachedFallback.MaxContext);
+
+        /// <summary>
         /// Runs the two probes and solves for the largest context that fits every device.
         /// <paramref name="devices"/> are the plan's devices in order, with FreeMib already measured.
         /// </summary>

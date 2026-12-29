@@ -201,6 +201,23 @@ public class SpeculationTests
     }
 
     [Fact]
+    public void Built_in_head_and_assistant_draft_are_not_reserved_under_moe_cache()
+    {
+        var config = TwoMachines();
+        var localPlan = LaunchPlan.Build(config, Select("localGpu"));
+
+        var builtIn = new LaunchExtras(localPlan.Optimizations, config.LlamaServer, WithHead, "p.gguf",
+                                       null, null, mmprojMib: 900, draftMib: 0).DevicesOf(localPlan, usesMoeCache: true);
+        Assert.Equal(900, builtIn[0].ReservedMib);
+        Assert.Equal(0, builtIn[0].ReservedMibPerToken);
+
+        var assistant = new LaunchExtras(localPlan.Optimizations, config.LlamaServer, Plain, "p.gguf",
+                                         "d.gguf", Assistant, mmprojMib: 900, draftMib: 800).DevicesOf(localPlan, usesMoeCache: true);
+        Assert.Equal(900, assistant[0].ReservedMib);
+        Assert.Equal(0, assistant[0].ReservedMibPerToken);
+    }
+
+    [Fact]
     public void Nothing_is_reserved_for_a_head_that_stays_unused()
         => Assert.All(Reserve(RawTwoMachines(), WithHead), device => Assert.Equal(0, device.ReservedMib));
 }
