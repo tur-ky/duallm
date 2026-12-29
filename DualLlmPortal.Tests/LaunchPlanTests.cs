@@ -190,9 +190,11 @@ public class LaunchPlanTests
         Assert.Equal("8966,6631,0", LaunchPlan.BuildTensorSplit(new[] { (false, 8966.0), (false, 7143.0), (true, 0.0) }));
         Assert.Equal("8966,7143,5941", LaunchPlan.BuildTensorSplit(new[] { (false, 8966.0), (false, 7143.0), (false, 7184.0) }, lastGpuReserveMib: 1243));
         Assert.Equal("8966,512", LaunchPlan.BuildTensorSplit(new[] { (false, 8966.0), (false, 900.0) }, lastGpuReserveMib: 1243));
+        Assert.Equal("11966,7143,6672", LaunchPlan.BuildTensorSplit(new[] { (false, 8966.0), (false, 7143.0), (false, 7184.0) }, firstGpuExtraWeightMib: 3000));
 
         var args = LaunchPlan.Build(RawTwoMachines(), Select("localGpu", "gpuA"))
-            .BuildArguments(Model, 4096, false, tensorSplit: "8966,7143");
-        Assert.Contains("--device CUDA0,RPC0 -ts 8966,7143", args);
+            .BuildArguments(Model, 4096, false, tensorSplit: "8966,7143", autoLocalExpertLayers: 6);
+        Assert.Contains("--device CUDA0,RPC0 -ts 8966,7143 -ncmoe 6", args);
+        Assert.Contains("-ngl 999", args);
     }
 }

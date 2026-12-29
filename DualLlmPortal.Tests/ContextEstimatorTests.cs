@@ -154,6 +154,41 @@ public class ContextEstimatorTests
     {
         Assert.Equal(32768, ContextEstimator.ApplyHighContextCushion(new ContextEstimate { MaxContext = 32768 }).MaxContext);
         Assert.Equal(65536, ContextEstimator.ApplyHighContextCushion(new ContextEstimate { MaxContext = 66000 }).MaxContext);
-        Assert.Equal(95000, ContextEstimator.ApplyHighContextCushion(new ContextEstimate { MaxContext = 100000 }).MaxContext);
+        var cushioned = ContextEstimator.ApplyHighContextCushion(new ContextEstimate
+        {
+            MaxContext = 100000,
+            LimitingDevice = "RTX 5070",
+            KibPerToken = 12.5,
+            HostMib = 15100,
+            GpuModelMib = 16400,
+        });
+        Assert.Equal(95000, cushioned.MaxContext);
+        Assert.Equal(15100, cushioned.HostMib);
+        Assert.Equal(16400, cushioned.GpuModelMib);
+    }
+
+    [Fact]
+    public void Host_ram_guard_rejects_offloads_that_would_page_physical_ram()
+    {
+        const double ram32GiB = 32768;
+        Assert.True(ContextEstimator.FitsInPhysicalRam(15000, ram32GiB));
+        Assert.True(ContextEstimator.FitsInPhysicalRam(24000, ram32GiB));
+        Assert.False(ContextEstimator.FitsInPhysicalRam(32300, ram32GiB));
+        Assert.True(ContextEstimator.FitsInPhysicalRam(32300, 0));   // unknown RAM does not block
+    }
+
+    [Fact]
+    public void Rebalance_weights_shifts_layers_off_overflowing_gpus_onto_spare_cards()
+    {
+        var devices = new[] { Gpu("CUDA0", 10000), Gpu("RPC0", 8000), Gpu("RPC1", 8000) };
+        var start = new[] { 13800.0, 7200.0, 6800.0 };
+        var spare = new Dictionary<string, double> { ["CUDA0"] = 888, ["RPC0"] = -300, ["RPC1"] = 1357 };
+
+        var next = ContextEstimator.RebalanceWeights(devices, start, spare, minStepMib: 320);
+
+        Assert.True(next[0] > start[0]);
+        Assert.Equal(7200 - 320, next[1]);
+        Assert.True(next[2] > start[2]);
+        Assert.Equal("14466,6880,7818", ContextEstimator.FormatWeights(devices, next));
     }
 }

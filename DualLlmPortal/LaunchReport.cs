@@ -15,15 +15,19 @@ public sealed record LaunchReport
     /// <summary>All of it in one line, e.g. "RTX 5070 only · q8_0 KV cache · built-in MTP".</summary>
     public string Summary { get; private init; } = "";
 
-    public static LaunchReport For(PortalConfig config, LaunchPlan plan, LaunchExtras extras, int? moeCacheMib)
+    public static LaunchReport For(PortalConfig config, LaunchPlan plan, LaunchExtras extras, int? moeCacheMib,
+                                   int autoLocalExpertLayers = 0)
     {
         var devices = plan.Selected.ToList();
 
-        // A launch can ask for an expert cache without ticking this PC's RAM, but the experts are there.
+        // A launch can place MoE experts in this PC's RAM without the user explicitly ticking local RAM.
         var localRam = config.Devices.FirstOrDefault(d => d.IsLocal && d.IsRam);
-        if (moeCacheMib != null && localRam != null && !devices.Contains(localRam)) devices.Add(localRam);
+        if ((moeCacheMib != null || autoLocalExpertLayers > 0) && localRam != null && !devices.Contains(localRam))
+        {
+            devices.Add(localRam);
+        }
 
-        var active = plan.Optimizations.Enabled ? Describe(plan, extras, moeCacheMib) : new List<string>();
+        var active = plan.Optimizations.Enabled ? Describe(plan, extras, moeCacheMib, autoLocalExpertLayers) : new List<string>();
 
         var where = devices.Count == 1 ? $"{devices[0].Label} only" : string.Join(" + ", devices.Select(d => d.Label));
         return new LaunchReport
@@ -35,7 +39,7 @@ public sealed record LaunchReport
         };
     }
 
-    private static List<string> Describe(LaunchPlan plan, LaunchExtras extras, int? moeCacheMib)
+    private static List<string> Describe(LaunchPlan plan, LaunchExtras extras, int? moeCacheMib, int autoLocalExpertLayers)
     {
         var active = new List<string>();
 
@@ -57,6 +61,7 @@ public sealed record LaunchReport
         }
 
         if (moeCacheMib != null) active.Add($"MoE cache {moeCacheMib} MiB");
+        if (autoLocalExpertLayers > 0) active.Add($"{autoLocalExpertLayers} expert layer{(autoLocalExpertLayers == 1 ? "" : "s")} in RAM");
         return active;
     }
 

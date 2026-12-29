@@ -70,6 +70,19 @@ public class LaunchReportTests
     }
 
     [Fact]
+    public void Automatic_multi_gpu_expert_offload_lists_local_ram_and_layer_count()
+    {
+        var config = TwoMachines();
+        var plan = LaunchPlan.Build(config, Select("localGpu", "gpuA", "gpuB"));
+        var report = LaunchReport.For(config, plan,
+            new LaunchExtras(plan.Optimizations, config.LlamaServer, Dense, null, null, null, 0, 0).ForLaunch(plan, null),
+            moeCacheMib: null, autoLocalExpertLayers: 6);
+
+        Assert.Equal(new[] { "localGpu", "gpuA", "gpuB", "localRam" }, report.EffectiveDevices);
+        Assert.Contains("6 expert layers in RAM", report.ActiveOptimizations);
+    }
+
+    [Fact]
     public void The_setup_page_caption_follows_the_config()
     {
         Assert.Contains("speculative decoding", LaunchReport.Preview(OptimizationSettings.Resolve(new LlamaServerConfig())));
